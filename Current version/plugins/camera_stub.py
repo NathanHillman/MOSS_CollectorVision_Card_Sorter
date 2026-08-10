@@ -24,3 +24,12 @@ class Plugin(CameraPluginBase):
             except Exception:
                 pass
             self.cap = None
+
+    def set_autofocus(self, enabled: bool):
+        if self.cap:
+            self.cap.set(cv2.CAP_PROP_AUTOFOCUS, 1 if enabled else 0)
+
+    def set_focus(self, value):
+        if self.cap:
+            self.cap.set(cv2.CAP_PROP_FOCUS, value)
+

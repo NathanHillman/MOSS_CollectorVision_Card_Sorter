@@ -1,3 +1,6 @@
+THIS NEEDS MASSIVE REVISIONS!
+
+
 Moss Machine — Python Software Explanation
 
 This document explains the Python software components that drive the Moss Machine card sorting system. The main components are `optimized_scanner.py` (recognition engine), `gui_interface_enhanced.py` (user interface), and supporting utilities.

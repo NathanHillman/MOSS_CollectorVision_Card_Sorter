@@ -1,3 +1,5 @@
+THIS NEEDS MASSIVE REVISIONS!!!
+
 Moss Machine — Arduino Firmware Explanation
 
 This document explains how the `Main.ino` Arduino firmware controls the Moss Machine card sorting hardware and communicates with the host Python application (`gui_interface_enhanced.py` and `optimized_scanner.py`).

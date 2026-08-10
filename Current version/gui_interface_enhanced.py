@@ -2691,6 +2691,12 @@ class ScannerGUI:
             try:
                 # Request a reasonable FPS if supported
                 self.camera.set(cv2.CAP_PROP_FPS, 30)
+
+                # Make the camera focus on a specific distance away to ensure 
+                #  consistent sharpness across run
+                self.camera.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+                self.camera.set(cv2.CAP_PROP_FOCUS, 250)  # TODO: Change this to correct value
+
             except Exception:
                 pass
             # Try to stabilize camera exposure/whitebalance where supported (only on Linux)

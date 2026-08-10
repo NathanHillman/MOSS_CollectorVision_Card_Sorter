@@ -1,0 +1,7 @@
+Use the TOF sensors to measure distance to card, get down to a specified distance, and have the camera focused for that distance.
+
+Create a way to remove an already scanned item from the session file (and master file)
+
+Schedule a program to run every day to download TCGCSV prices for that day and update prices in master file
+ - Should also run the code (if needed) to update the catalogs for CollectorVision
+
