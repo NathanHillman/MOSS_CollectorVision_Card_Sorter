@@ -257,7 +257,7 @@ ERROR_CODES: dict[str, dict] = {
     "E514": {
         "title": "Unknown Command Received",
         "description": "Arduino received a command it did not recognise.",
-        "fix": "Check for typos in command names. Ensure firmware version matches the PC software.",
+        "fix": "This is sadly the way it should be the vast majority of the time. There is just no way of knowing if this is incorrect.",
         "severity": "warning",
     },
 

@@ -5,3 +5,5 @@ Create a way to remove an already scanned item from the session file (and master
 Schedule a program to run every day to download TCGCSV prices for that day and update prices in master file
  - Should also run the code (if needed) to update the catalogs for CollectorVision
 
+Have a potential workflow accepts duplicates up to a certain #, then starts rejecting.
+

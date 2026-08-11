@@ -2669,6 +2669,11 @@ class ScannerGUI:
         if getattr(self, 'camera_plugin', None):
             try:
                 ok = bool(self.camera_plugin.open(0))
+
+                # Make the camera focus on a specific distance away to ensure 
+                #  consistent sharpness across run
+                self.camera_plugin.set_autofocus(False)
+                self.camera_plugin.set_focus(250)  # TODO: Change this to correct value
             except Exception as e:
                 ok = False
                 self.log_status(f"Camera plugin open failed: {e}", error=True)
@@ -2691,11 +2696,6 @@ class ScannerGUI:
             try:
                 # Request a reasonable FPS if supported
                 self.camera.set(cv2.CAP_PROP_FPS, 30)
-
-                # Make the camera focus on a specific distance away to ensure 
-                #  consistent sharpness across run
-                self.camera.set(cv2.CAP_PROP_AUTOFOCUS, 0)
-                self.camera.set(cv2.CAP_PROP_FOCUS, 250)  # TODO: Change this to correct value
 
             except Exception:
                 pass
