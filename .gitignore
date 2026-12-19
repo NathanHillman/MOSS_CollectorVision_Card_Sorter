@@ -220,9 +220,9 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Files specific to this repo
-recognition_data/
+**/recognition_data/
 Collection/
 **/*.pkl
-Dictionaries/scryfall_bulk_timestamp.txt
-Dictionaries/tcgcsv_timestamp.txt
+**/Dictionaries/scryfall_bulk_timestamp.txt
+**/Dictionaries/tcgcsv_timestamp.txt
 
