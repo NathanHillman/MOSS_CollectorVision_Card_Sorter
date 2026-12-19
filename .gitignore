@@ -222,3 +222,7 @@ __marimo__/
 # Files specific to this repo
 recognition_data/
 Collection/
+**/*.pkl
+Dictionaries/scryfall_bulk_timestamp.txt
+Dictionaries/tcgcsv_timestamp.txt
+
