@@ -47,7 +47,7 @@ enum Pins {
 };
 
 // The current step size on XY motors and z motor
-#define XY_STEP_RATIO 16
+#define XY_STEP_RATIO 4
 #define Z_STEP_RATIO 4
 
 #define MAX_CARDS_PER_TRAY 400
@@ -106,10 +106,16 @@ const float XY_TESTED_ACCEL     = 2500.0 * XY_STEP_RATIO;  //steps/sec^2
 // These should only be changed if the size of the trays change
 short Xcal = 330 * XY_STEP_RATIO, Ycal = 455 * XY_STEP_RATIO, Zcal = 100 * Z_STEP_RATIO;
 
-short initial_pickup_distance = 6000, initial_drop_distance = 16000;  //Intial movement distances
+const int MM_FROM_ENDSTOP_TO_TOP_OF_TRAYS = 325;
+long steps_away_from_z_endstop = 0;
+
+// We are assuming that we are dropping from 20 mm (see pick()), thus
+//  We want to drop it 5 mm more than that to ensure the card is in the tray
+//  before release.
+long initial_drop_distance = (long)25 * Zcal;
 short pickup_threshold = 40, release_threshold = 40;
 boolean whichVacuumPicks = false;
-short HCC = 100;
+short HCC = 50;
 uint8_t cardsSinceHoming = 0;
 
 /**************************
@@ -249,7 +255,7 @@ void loop() {
 }  
 
 //Handle the picking process, with retries
-void pick(short steps, byte Release) {
+void pick(long steps, byte Release) {
   auto turnOnOffVacuum = [](byte OnOff, short someDelay) {
     if (whichVacuumPicks) {digitalWrite(Vacuum1, OnOff); delay(someDelay); }
     else { digitalWrite(Vacuum2,OnOff); delay(someDelay); }
@@ -264,10 +270,18 @@ void pick(short steps, byte Release) {
     return;
   }
 
+  // Only move up far enough to get barely over the tray.
+  // When touching the endstop, there is 325- mm away. At the same time, there is 58 mm from
+  //  suction cups to top of tray. 
+  // Thus, however far we are from the endstop, subtract the 58 mm from it to know how far
+  //  to get up to top of tray. Add 20 mm for clearance, and if somehow we mess up so badly in 
+  //  50 attemps (how long until a homing), we deserve to fail.
+  long steps_up_to_go = steps_away_from_z_endstop - (38 * Zcal);
   if (Release == 0) {
 retrypickup:
     turnOnOffVacuum(HIGH,500);
-    Move1(steps);
+    
+    Move1(steps_up_to_go);
   }
     
   ReadRange(3);
@@ -278,14 +292,39 @@ retrypickup:
       REPORT_ERROR(EC_PICKUP_RETRY, "10 retries failed");
       StopMachine();
     } 
-    else {Move1(-steps);goto retrypickup;}                
+    else {Move1(-steps_up_to_go);goto retrypickup;}                
   }
 }  
 
 //The calibration-dependent part of homing
 void GoToCenter() {
-  Move1(-3000); delay(200);
-  Move4(Xcal * 3 + (85 * XY_STEP_RATIO), Ycal * 2 + (41 * XY_STEP_RATIO));
+  Move4((long)Xcal * 3 + (85 * XY_STEP_RATIO), (long)Ycal * 2 + (41 * XY_STEP_RATIO));
+
+  steps_away_from_z_endstop = 0;
+
+  // Converge toward 98mm. Use a tolerance rather than exact equality — ToF
+  // noise and mechanical rounding mean an exact integer match isn't
+  // guaranteed — and cap attempts so a bad reading or overshoot can't hang
+  // the whole board waiting forever (Homemachine() never returning means
+  // "<Arduino is ready>" never prints, and the PC side just times out).
+  const int Z_CENTER_TOLERANCE_MM = 1;
+  const byte MAX_Z_CENTER_ATTEMPTS = 15;
+
+  ReadRange(1);
+  int awayFromPerfectmm = 98 - ((range[0] + range[1]) / 2);
+  byte attempts = 0;
+  while (abs(awayFromPerfectmm) > Z_CENTER_TOLERANCE_MM) {
+    if (attempts >= MAX_Z_CENTER_ATTEMPTS) {
+      REPORT_ERROR(EC_HOME_Z_FAIL, "Z center no converge");
+      break;
+    }
+    long toMove = (long)awayFromPerfectmm * Zcal;
+    Move1(toMove);
+    ReadRange(1);
+    awayFromPerfectmm = 98 - ((range[0] + range[1]) / 2);
+    attempts++;
+  }
+
   atHomePosition = true;
 }
 
@@ -294,10 +333,10 @@ void Homemachine() {
   PrintLCD("Calibrating", " ");ReadEndstops();
 
   // Set constant speeds for each of the motors
-  stepperX.setSpeed(-1000);
-  stepperE0.setSpeed(1000);
-  stepperY.setSpeed(-1000);
-  stepperE1.setSpeed(-1000);
+  stepperX.setSpeed(-500);
+  stepperE0.setSpeed(500);
+  stepperY.setSpeed(-500);
+  stepperE1.setSpeed(-500);
   stepperZ.setSpeed(1000);
 
   // Home Z
@@ -350,7 +389,7 @@ void MotorsOnOff(boolean OnOff) { //Turns all motors on or off
 
 void DetermineAction() { //Figure out what to do
   // Parse optional step count from manual movement commands (e.g. "CalibrateX1,10")
-  int manualSteps = 5; // default steps per button press
+  long manualSteps = 5; // default steps per button press
   int commaIdx = cmdFromPC.indexOf(',');
   if (commaIdx > 0) {
     String stepStr = cmdFromPC.substring(commaIdx + 1);
@@ -480,7 +519,7 @@ void LoopThroughTrays(byte first, byte last) {
       PrintLCD("Tray assigned ", cmdFromPC);
       delay(10);                                 //if tray assignment is empty assign it the received variable
     }
-    if (trays[i].assignedTrayValue == cmdFromPC && trays[i].numCards <= 375) {
+    if (trays[i].assignedTrayValue == cmdFromPC && trays[i].numCards <= MAX_CARDS_PER_TRAY) {
       MoveCardToTray(i);                                   //if tray assignment equals received value go to that tray and break the loop
       Serial.println((String) "Went to tray" + i);
       break;
@@ -503,14 +542,12 @@ void LoopThroughTrays(byte first, byte last) {
 void MoveCardToTray(short var) {
   atHomePosition = false;  //Mark as not at home during tray operation
 
-  //Move the Z-axis to the initial pickup position and read the range
-  Move1(-initial_pickup_distance);
   ReadRange(1); 
 
-  //Pick the card, Increment the total cardsSinceHoming and tray count
-  pick((range[0] + range[1]) / 2 * Zcal, 0);
-  cardsSinceHoming++;
-  trays[var].numCards++; 
+  //Pick the card, and decrease the constant mm for distance between TOF sensor and the vaccum cups
+  long pickup_steps = (long)((range[0] + range[1]) / 2 - 22) * Zcal;
+  Serial.println(pickup_steps);
+  pick(pickup_steps, 0);
 
   //Determine the X and Y coordinates based on the tray number
   short x, y;
@@ -527,18 +564,28 @@ void MoveCardToTray(short var) {
 knowXY:
 
   // Multiply the offset by the size of a tray to find steps needed to travel the distance
-  int XstepsToGo = Xcal * x;
-  int YstepsToGo = Ycal * y;
+  long XstepsToGo = (long)Xcal * x;
+  long YstepsToGo = (long)Ycal * y;
   Move4(XstepsToGo, YstepsToGo); // Move to coordinate
-
-  pick(initial_drop_distance, 1); 
+ 
   ReadRange(5); 
+  pick(initial_drop_distance, 1);
+  cardsSinceHoming++;
+  trays[var].numCards++; 
 
   // Move back to home tray
   Move4(-XstepsToGo, -YstepsToGo); 
 
-  //Move Z back up to home position
-  Move1(initial_pickup_distance); 
+  // Make sure we are 98 mm away
+  ReadRange(1);
+  int awayFromPerfectmm = 98 - ((range[0] + range[1]) / 2);
+  while (awayFromPerfectmm != 0) {
+    long toMove = (long)awayFromPerfectmm * Zcal;
+    Move1(toMove);
+    ReadRange(1);
+    awayFromPerfectmm = 98 - ((range[0] + range[1]) / 2);
+  }
+
 
   //If HCC count reached, rehome the machine
   if (cardsSinceHoming % HCC == 0 && cardsSinceHoming >= HCC / 2) { 
@@ -549,7 +596,7 @@ knowXY:
 }
 
 //Function to move in 4 directions based on the provided parameters.
-void Move4(short stepsX, short stepsY) {
+void Move4(long stepsX, long stepsY) {
   stepperX.move(stepsX);   stepperE0.move(-stepsX); // E0 must turn opposite of X
   stepperY.move(stepsY);   stepperE1.move(stepsY);  // E1 turns same as Y
 
@@ -560,8 +607,11 @@ void Move4(short stepsX, short stepsY) {
 }
 
 //Function to move along the Z-axis with a specified direction and steps
-void Move1(short steps) {
+void Move1(long steps) {
   stepperZ.move(steps);
+
+  // Log how far away we are moving from the endstop.
+  steps_away_from_z_endstop += -steps;
   while (stepperZ.distanceToGo() != 0) {
     stepperZ.run();
   }
@@ -578,7 +628,7 @@ void ReadRange(byte var1) {
     Serial.println("Reading TOF sensors.");
   #endif
 
-  range[var1 - 1] = vl.readRange();  delay(10);
+  range[var1 - 1] = vl2.readRange();  delay(10);
 
   #if DEBUG
     Serial.println(range[var1 - 1]);

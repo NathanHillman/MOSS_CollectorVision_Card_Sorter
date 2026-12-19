@@ -1,4 +1,8 @@
 """
+I should add the CollectorVision errors here
+"""
+"""
+
 TCG Card Scanner — Error Code Reference
 ========================================
 Format: E{category}{number}

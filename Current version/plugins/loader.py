@@ -27,9 +27,8 @@ class PluginManager:
                     inst = PluginClass()
                     name = getattr(inst, 'name', modname)
                     self.plugins[name] = inst
-            except Exception:
-                # Keep discovery tolerant; caller can inspect logs
+            except Exception as e:
+                print(f"Failed to load plugin {modname}: {e}")
                 continue
-
     def get_plugin(self, name):
         return self.plugins.get(name)

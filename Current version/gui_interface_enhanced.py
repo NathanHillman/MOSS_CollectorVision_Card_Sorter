@@ -59,6 +59,7 @@ import urllib.parse
 import sqlite3
 import glob
 from error_codes import ERROR_CODES, lookup as _ec_lookup, format_log as _elog
+from collections import deque
 
 # Plugin support
 try:
@@ -66,63 +67,18 @@ try:
 except Exception:
     PluginManager = None
 
+# Import Cornelius and Milo
+from collectorVision_mtg_recognizer import CollectorVisionScanner
+
+# All globals
+from global_variables import *
+
 
 class ScannerGUI:
-    # Hard-coded mapping from display game name -> recognition DB numeric id
-    HARD_CODE_GAME_IDS = {
-                        "Magic: The Gathering": "1",
-                        "YuGiOh": "2",
-                        "Pokemon": "3",
-                        "Epic": "7",
-                        "WoW": "10",
-                        "Cardfight Vanguard": "12",
-                        "Force of Will": "13",
-                        "Dice Masters": "14",
-                        "Future Card BuddyFight": "15",
-                        "Weiss Schwarz": "16",
-                        "Dragon Ball Z TCG": "18",
-                        "Final Fantasy TCG": "19",
-                        "UniVersus": "20",
-                        "Star Wars: Destiny": "21",
-                        "Dragon Ball Super: Masters": "22",
-                        "Dragoborne": "23",
-                        "MetaX TCG": "25",
-                        "Zombie World Order TCG": "31",
-                        "The Caster Chronicles": "32",
-                        "My Little Pony CCG": "33",
-                        "Exodus TCG": "42",
-                        "Lightseekers TCG": "43",
-                        "Munchkin CCG": "48",
-                        "Warhammer Age of Sigmar Champions TCG": "49",
-                        "Transformers TCG": "51",
-                        "Bakugan TCG": "52",
-                        "Argent Saga TCG": "55",
-                        "Flesh and Blood TCG": "56",
-                        "Digimon Card Game": "57",
-                        "Gate Ruler": "59",
-                        "MetaZoo": "60",
-                        "WIXOSS": "61",
-                        "One Piece Card Game": "62",
-                        "Disney Lorcana": "63",
-                        "Battle Spirits Saga": "64",
-                        "Shadowverse: Evolve": "65",
-                        "Grand Archive TCG": "66",
-                        "Akora TCG": "67",
-                        "Kryptik TCG": "68",
-                        "Sorcery: Contested Realm": "69",
-                        "Alpha Clash": "70",
-                        "Star Wars: Unlimited": "71",
-                        "Dragon Ball Super: Fusion World": "72",
-                        "Union Arena": "73",
-                        "Elestrals": "75",
-                        "Pokemon Japan": "76",
-                        "Gundam Card Game": "77",
-                        "hololive OFFICIAL CARD GAME": "78",
-                        "Godzilla Card Game": "79",
-                        "Riftbound: League of Legends Trading Card Game": "80",
-                        "Waifu": "81",
-    }
     def __init__(self, root):
+        # Create a copy of the global dict for pruning purposes
+        self.hard_code_game_ids = HARD_CODE_GAME_IDS
+
         # Prune any hard-coded game mappings that correspond to games with load=0
         try:
             self._prune_hardcoded_map()
@@ -203,7 +159,7 @@ class ScannerGUI:
             self._ensure_unified_db_prompt()
         except Exception:
             pass
-        self._init_scanner()
+
         # Plugin manager: discover optional camera/recognition/arduino plugins
         self.plugin_manager = None
         self.camera_plugin = None
@@ -220,12 +176,26 @@ class ScannerGUI:
             except Exception as e:
                 self.log_status(f"Plugin loader error: {e}", error=True)
                 self.log_error('E108', str(e))
+
+        # Initialize the optimized_scanner and the CollectorVisionScanner
+        self._init_scanner()
+        self.CVscanner = CollectorVisionScanner(min_sharpness=0.05)
+        self.active_game_key = "Magic: The Gathering"  # <-- thread-safe mirror for _perform_scan
+        self.MAGIC_GAME_KEY = "Magic: The Gathering"
+
+        # The number of seconds it takes of no card being detected before shutting down
+        self.last_card_seen_time = 0
+        self.idle_timeout_seconds = 300  # overwritten from the GUI var at start_camera()
+        self._session_finalized = True   # nothing to finalize until a session actually starts
+
         # Start a lightweight poll to detect combobox changes on platforms where events may not fire
         try:
             self._last_game_var = self.game_var.get()
             self.root.after(500, self._poll_game_var)
         except Exception:
             pass
+
+
     def _setup_gui(self):
         """Setup main GUI with tabbed interface"""
 
@@ -448,6 +418,7 @@ class ScannerGUI:
             ("Type", "type"),
             ("Buy Mode", "buy"),
             ("Alpha (A-Z)", "alpha"),
+            ("Second Alpha (A-Z)", "second_alpha"),
             ("Rarity", "rarity"),
             ("Finish (Foil)", "finish")
         ]
@@ -481,7 +452,7 @@ class ScannerGUI:
         filter_row1.pack(fill=tk.X, padx=20, pady=3)
         
         tk.Label(filter_row1, text="Game:", bg='#1e1e1e', fg='#aaa', font=('Arial', 9), width=8, anchor=tk.W).pack(side=tk.LEFT)
-        self.game_var = tk.StringVar(value="All Games")
+        self.game_var = tk.StringVar(value="Magic: The Gathering")
         self.game_combo = ttk.Combobox(filter_row1, textvariable=self.game_var, state='readonly', width=25)
         self.game_combo.pack(side=tk.LEFT, padx=5)
         # Apply button to force loading a selected game (helpful if events don't fire)
@@ -527,14 +498,23 @@ class ScannerGUI:
         self.threshold_var = tk.StringVar(value="1000000")
         tk.Entry(threshold_frame, textvariable=self.threshold_var, width=15, 
                 bg='#404040', fg='#fff', insertbackground='#fff').pack(side=tk.LEFT, padx=5)
-        
-        # Inventory
-        self._section_label(frame, "INVENTORY")
-        self.inventory_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(frame, text="Track Inventory (Reject Duplicates)", variable=self.inventory_var,
-                      command=self.toggle_inventory, bg='#1e1e1e', fg='#fff', selectcolor='#404040',
-                      font=('Arial', 10), activebackground='#1e1e1e', activeforeground='#fff').pack(anchor=tk.W, padx=20, pady=5)
-        
+
+        idle_frame = tk.Frame(frame, bg='#1e1e1e')
+        idle_frame.pack(fill=tk.X, padx=20, pady=5)
+        tk.Label(idle_frame, text="Idle Session Timeout (min):", bg='#1e1e1e', fg='#aaa', font=('Arial', 9)).pack(side=tk.LEFT)
+        self.idle_timeout_minutes_var = tk.IntVar(value=5)
+        tk.Spinbox(idle_frame, from_=1, to=120, textvariable=self.idle_timeout_minutes_var, width=6,
+                bg='#404040', fg='#fff', insertbackground='#fff').pack(side=tk.LEFT, padx=5)
+
+        def _apply_idle_timeout(*args):
+            try:
+                self.idle_timeout_seconds = max(1, int(self.idle_timeout_minutes_var.get())) * 60
+            except Exception:
+                pass
+
+        self.idle_timeout_minutes_var.trace_add('write', _apply_idle_timeout)
+        _apply_idle_timeout()  # seed it from the widget's initial value immediately
+
         # Status log
         self._section_label(frame, "STATUS LOG")
         status_frame = tk.Frame(frame, bg='#1a1a1a', relief=tk.SUNKEN, bd=1)
@@ -569,7 +549,7 @@ class ScannerGUI:
         conn_row.pack(pady=8, padx=10)
         
         tk.Label(conn_row, text="Port:", bg='#1a1a1a', fg='#fff', font=('Arial', 9)).pack(side=tk.LEFT, padx=3)
-        self.serial_port_var = tk.StringVar(value="COM3")
+        self.serial_port_var = tk.StringVar(value="COM4")
         tk.Entry(conn_row, textvariable=self.serial_port_var, width=8, bg='#404040', fg='#fff', insertbackground='#fff').pack(side=tk.LEFT, padx=3)
         
         tk.Label(conn_row, text="Baud:", bg='#1a1a1a', fg='#fff', font=('Arial', 9)).pack(side=tk.LEFT, padx=(10, 3))
@@ -1000,7 +980,7 @@ class ScannerGUI:
         if scanner_games:
             for game_key, info in sorted(scanner_games.items(), key=lambda x: x[0]):
                 display = info.get('display_name') or game_key
-                gid = str(info.get('id') or self.HARD_CODE_GAME_IDS.get(display, game_key))
+                gid = str(info.get('id') or self.hard_code_game_ids.get(display, game_key))
                 game_rows.append((display, gid))
         else:
             unified_path = getattr(self, 'unified_db_path', None) or os.path.join(
@@ -1067,7 +1047,7 @@ class ScannerGUI:
                 pass
 
     def _prune_hardcoded_map(self):
-        """Remove entries from HARD_CODE_GAME_IDS where games.load = 0 in the unified DB."""
+        """Remove entries from hard_code_game_ids where games.load = 0 in the unified DB."""
         try:
             _db = os.path.join(os.path.dirname(__file__), 'recognition_data', 'unified_card_database.db')
             if not os.path.exists(_db):
@@ -1078,9 +1058,9 @@ class ScannerGUI:
             rows = cur.fetchall()
             conn.close()
             remove_names = {r[0] for r in rows}
-            for name in list(self.HARD_CODE_GAME_IDS.keys()):
+            for name in list(self.hard_code_game_ids.keys()):
                 if name in remove_names:
-                    del self.HARD_CODE_GAME_IDS[name]
+                    del self.hard_code_game_ids[name]
         except Exception:
             # don't fail GUI startup if DB not present or query fails
             return
@@ -1823,7 +1803,7 @@ class ScannerGUI:
         game_labels = []
         for game_key, info in self.scanner.games.items():
             display = info.get('display_name') or game_key
-            gid = str(info.get('id') or self.HARD_CODE_GAME_IDS.get(display, ''))
+            gid = str(info.get('id') or self.hard_code_game_ids.get(display, ''))
             display_token = (display or '').lower()
             key_token = str(game_key).lower()
             # Require that the game is allowed by the unified DB
@@ -1866,6 +1846,7 @@ class ScannerGUI:
     def on_game_change(self, event=None):
         """Handle game selection"""
         selected = self.game_var.get()
+        self._last_game_var = selected  # keep the thread-safe mirror current immediately
         self.log_status(f"Dropdown changed -> selected: {selected}")
         # refresh local file list in case something changed
         self._scan_local_recognition_files()
@@ -1876,7 +1857,7 @@ class ScannerGUI:
             allowed = []
             if allowed_ids:
                 for key, info in self.scanner.games.items():
-                    gid = str(info.get('id') or self.HARD_CODE_GAME_IDS.get(info.get('display_name') or key, ''))
+                    gid = str(info.get('id') or self.hard_code_game_ids.get(info.get('display_name') or key, ''))
                     display_token = (info.get('display_name') or key).lower()
                     if gid in allowed_ids and (gid in local_ids or display_token in set(getattr(self, 'available_game_names', set()))):
                         allowed.append(key)
@@ -1885,6 +1866,7 @@ class ScannerGUI:
                 self.scanner.set_active_games(allowed)
             except Exception:
                 self.scanner.active_games = allowed
+            self.active_game_key = None  # <-- thread-safe mirror for _perform_scan
             self.log_status(f"Game filter: All (restricted to {len(allowed)} local games)")
         else:
             # resolve display label to internal game key
@@ -1895,6 +1877,7 @@ class ScannerGUI:
                     self.scanner.set_active_games([game_key])
                 except Exception:
                     self.scanner.active_games = [game_key]
+                self.active_game_key = game_key  # <-- thread-safe mirror for _perform_scan
                 self.log_status(f"Game filter: {selected}")
                 self._load_game_data(game_key)
                 return
@@ -1906,6 +1889,7 @@ class ScannerGUI:
                         self.scanner.set_active_games([k])
                     except Exception:
                         self.scanner.active_games = [k]
+                    self.active_game_key = game_key  # <-- thread-safe mirror for _perform_scan
                     self.log_status(f"Game filter: {selected}")
                     self._load_game_data(k)
                     return
@@ -2022,13 +2006,6 @@ class ScannerGUI:
         self.scan_mode_label.config(text=mode_text, fg='#4CAF50' if self.auto_scan else '#2196F3')
         self.log_status(f"Scan mode: {mode_text}")
     
-    def toggle_inventory(self):
-        """Toggle inventory tracking"""
-        if self.scanner:
-            enabled = self.inventory_var.get()
-            self.scanner.enable_inventory_tracking(enabled)
-            self.log_status(f"Inventory tracking {'ON' if enabled else 'OFF'}")
-    
     def update_vector_backend(self):
         """Update match backend (pHash only)"""
         backend = self.vector_backend.get()
@@ -2114,12 +2091,14 @@ class ScannerGUI:
                     except Exception:
                         ok = False
 
+                """
                 if not ok:
                     try:
                         ok = bool(self.scanner.init_serial())
                     except Exception as e:
                         self.root.after(0, lambda err=e: self.log_error('E405', str(err)))
                         ok = False
+                """
             except Exception as e:
                 self.root.after(0, lambda err=e: self.log_error('E405', str(err)))
                 ok = False
@@ -2492,49 +2471,58 @@ class ScannerGUI:
     def _add_to_history(self, card_info, bin_result, sorting_mode):
         """Add scan to history and save to collection"""
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        name = card_info.get('name', 'Unknown')
-        game = card_info.get('game', 'Unknown')
-        set_code = card_info.get('set', 'N/A')
-        
-        # Save to collection using current default settings
-        saved_entry = None
-        if self.scanner and self.scanner.collection_manager:
-            try:
-                saved_entry = self.scanner.save_to_collection(
-                    card_info,
-                    quantity=1,
-                    condition=self.default_condition.get(),
-                    language=self.default_language.get(),
-                    is_foil=self.default_foil.get()
-                )
-            except Exception as e:
-                self.log_error('E603', str(e))
-        
-        # Extract data from saved entry or use defaults
-        if saved_entry:
-            condition = saved_entry.get('condition', 'N/A')
-            language = saved_entry.get('language', 'N/A')
-            is_foil = saved_entry.get('is_foil', False)
-            sku = saved_entry.get('sku', 'N/A')
+
+        # Do all of this if the game isn't Magic
+        is_magic = getattr(self, 'active_game_key', None) == self.MAGIC_GAME_KEY
+
+        if is_magic:
+            # Do it my way: Use the Workbook and 
+            pass
         else:
-            condition = self.default_condition.get()
-            language = self.default_language.get()
-            is_foil = self.default_foil.get()
-            sku = 'N/A'
-        
-        # Add to table (enhanced with more columns)
-        self.scan_table.insert('', 0, values=(
-            timestamp.split()[1],  # Time only
-            name[:25],             # Card name (truncated)
-            game[:12],             # Game
-            set_code[:8],          # Set
-            condition[:12],        # Condition
-            language,              # Language
-            'Yes' if is_foil else 'No',  # Foil
-            sku                    # SKU
-        ))
-        
-        self._update_stats()
+            name = card_info.get('name', 'Unknown')
+            game = card_info.get('game', 'Unknown')
+            set_code = card_info.get('set', 'N/A')
+
+            
+            # Save to collection using current default settings
+            saved_entry = None
+            if self.scanner and self.scanner.collection_manager:
+                try:
+                    saved_entry = self.scanner.save_to_collection(
+                        card_info,
+                        quantity=1,
+                        condition=self.default_condition.get(),
+                        language=self.default_language.get(),
+                        is_foil=self.default_foil.get()
+                    )
+                except Exception as e:
+                    self.log_error('E603', str(e))
+            
+            # Extract data from saved entry or use defaults
+            if saved_entry:
+                condition = saved_entry.get('condition', 'N/A')
+                language = saved_entry.get('language', 'N/A')
+                is_foil = saved_entry.get('is_foil', False)
+                sku = saved_entry.get('sku', 'N/A')
+            else:
+                condition = self.default_condition.get()
+                language = self.default_language.get()
+                is_foil = self.default_foil.get()
+                sku = 'N/A'
+            
+            # Add to table (enhanced with more columns)
+            self.scan_table.insert('', 0, values=(
+                timestamp.split()[1],  # Time only
+                name[:25],             # Card name (truncated)
+                game[:12],             # Game
+                set_code[:8],          # Set
+                condition[:12],        # Condition
+                language,              # Language
+                'Yes' if is_foil else 'No',  # Foil
+                sku                    # SKU
+            ))
+            
+            self._update_stats()
     
     def export_collection(self):
         """Export collection using scanner's collection manager"""
@@ -2665,6 +2653,16 @@ class ScannerGUI:
         """Start camera"""
         if self.running:
             return
+
+        # A previous stop_camera() (or _video_loop's own exit cleanup) nulls
+        # camera_plugin after closing it, to avoid a double-close race. Re-fetch
+        # the same instance from the manager before trying to open it again.
+        if not getattr(self, 'camera_plugin', None) and getattr(self, 'plugin_manager', None):
+            try:
+                self.camera_plugin = self.plugin_manager.get_plugin('camera')
+            except Exception as e:
+                self.log_status(f"Camera plugin re-acquire failed: {e}", error=True)
+
         # If a camera plugin is available, prefer it
         if getattr(self, 'camera_plugin', None):
             try:
@@ -2673,7 +2671,7 @@ class ScannerGUI:
                 # Make the camera focus on a specific distance away to ensure 
                 #  consistent sharpness across run
                 self.camera_plugin.set_autofocus(False)
-                self.camera_plugin.set_focus(250)  # TODO: Change this to correct value
+                self.camera_plugin.set_focus(255)
             except Exception as e:
                 ok = False
                 self.log_status(f"Camera plugin open failed: {e}", error=True)
@@ -2681,7 +2679,7 @@ class ScannerGUI:
             if not ok:
                 self.log_status("✗ Camera plugin failed to open, falling back to OpenCV", error=True)
                 self.camera_plugin = None
-
+        """
         if not getattr(self, 'camera_plugin', None):
             self.camera = cv2.VideoCapture(0)
             if not self.camera.isOpened():
@@ -2713,8 +2711,11 @@ class ScannerGUI:
                     self.camera.set(cv2.CAP_PROP_GAIN, 0)
             except Exception:
                 pass
-        
+        """
+
         self.running = True
+        self.last_card_seen_time = time.time()
+        self._session_finalized = False
         self.start_btn.configure(state=tk.DISABLED)
         self.stop_btn.configure(state=tk.NORMAL)
         self.log_status("✓ Camera started")
@@ -2738,6 +2739,7 @@ class ScannerGUI:
                 plugin.close()
             except Exception:
                 pass
+        """
         else:
             cam = getattr(self, 'camera', None)
             self.camera = None
@@ -2746,12 +2748,15 @@ class ScannerGUI:
                     cam.release()
                 except Exception:
                     pass
+        """
         self.start_btn.configure(state=tk.NORMAL)
         self.stop_btn.configure(state=tk.DISABLED)
         self.log_status("⏸ Camera stopped")
-    
+
     def _video_loop(self):
         """Video processing loop"""
+        frame_burst = []  # (frame, detection) pairs, filled only during a Magic capture
+
         while self.running:
             if getattr(self, 'camera_plugin', None):
                 try:
@@ -2759,57 +2764,82 @@ class ScannerGUI:
                 except Exception:
                     ret = False
                     frame = None
-            else:
-                cam = getattr(self, 'camera', None)
-                if cam is None:
-                    break  # stop_camera released the camera
-                try:
-                    ret, frame = cam.read()
-                except Exception:
-                    ret = False
-                    frame = None
-            if not ret:
-                break
-            
+
+            if frame is None:
+                time.sleep(0.03)
+                continue
+
             self.current_frame = frame.copy()
             display_frame = frame.copy()
-            
-            # Normalize brightness to reduce flashing before detection
-            # Display-normalized frame to reduce flashing, but use raw frame for detection
-            try:
-                proc_frame = self._normalize_brightness(frame)
-            except Exception:
-                proc_frame = frame
 
-            # Use original/raw frame for contour detection to match the Original recognition pipeline
-            card_approx = self.scanner._find_card_contour(frame)
-            
-            if card_approx is not None:
-                cv2.drawContours(display_frame, [card_approx], -1, (0, 255, 0), 3)
+            detection = self.CVscanner.detect_frame(frame)
+
+            if detection is not None:
+                self.last_card_seen_time = time.time()
+                contour = self._detection_to_contour(detection, frame.shape)
+                cv2.drawContours(display_frame, [contour], -1, (0, 255, 0), 3)
                 cv2.putText(display_frame, "CARD DETECTED", (10, 30),
-                           cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-                
-                # Only start a scan if cooldown has passed and no scan in progress.
-                if self.auto_scan and (time.time() - self.last_scan_time) > self.scan_cooldown and not getattr(self, '_scan_in_progress', False):
-                    # Show immediate UI feedback that scanning will occur
-                    try:
+                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+
+                is_magic = getattr(self, 'active_game_key', None) == self.MAGIC_GAME_KEY
+                ready_to_trigger = (
+                    self.auto_scan
+                    and (time.time() - self.last_scan_time) > self.scan_cooldown
+                    and not getattr(self, '_scan_in_progress', False)
+                )
+
+                if is_magic:
+                    # Start filling once conditions are met, or keep filling if already started.
+                    if ready_to_trigger or frame_burst:
+                        if not frame_burst:
+                            self._scan_in_progress = True  # claim the slot on the first frame
+                        frame_burst.append((frame.copy(), detection))
+                        self.detection_info = {
+                            'status': 'scanning',
+                            'message': f'Scanning... {len(frame_burst)}/{self.CVscanner.num_frames}'
+                        }
+                        if len(frame_burst) >= self.CVscanner.num_frames:
+                            burst, frame_burst = frame_burst, []
+                            try:
+                                self.root.after(10, lambda b=burst: threading.Thread(
+                                    target=self._run_scan_thread, args=(b,), daemon=True).start())
+                            except Exception:
+                                try:
+                                    threading.Thread(target=self._run_scan_thread, args=(burst,), daemon=True).start()
+                                except Exception:
+                                    self._scan_in_progress = False
+                else:
+                    # Non-Magic games: unchanged, single frame is enough.
+                    if ready_to_trigger:
                         self.detection_info = {'status': 'scanning', 'message': 'Scanning...'}
-                    except Exception:
-                        pass
-                    # Set in-progress flag and schedule the heavy work shortly so the UI can update first
-                    try:
                         self._scan_in_progress = True
-                        self.root.after(10, lambda f=frame.copy(), a=card_approx.copy(): threading.Thread(target=self._run_scan_thread, args=(f, a), daemon=True).start())
-                    except Exception:
-                        # Fallback to immediate thread start
+                        burst = [(frame.copy(), detection)]
                         try:
-                            threading.Thread(target=self._run_scan_thread, args=(frame.copy(), card_approx.copy()), daemon=True).start()
+                            self.root.after(10, lambda b=burst: threading.Thread(
+                                target=self._run_scan_thread, args=(b,), daemon=True).start())
                         except Exception:
-                            pass
+                            try:
+                                threading.Thread(target=self._run_scan_thread, args=(burst,), daemon=True).start()
+                            except Exception:
+                                self._scan_in_progress = False
             else:
                 cv2.putText(display_frame, "NO CARD", (10, 30),
-                           cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-            
+                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                # Card left frame mid-burst — discard rather than mix frames from two placements.
+                if frame_burst:
+                    frame_burst = []
+                    self._scan_in_progress = False
+                    self.detection_info = None
+
+                if self.running and (time.time() - self.last_card_seen_time) > self.idle_timeout_seconds:
+                    self.running = False
+                    reason = f"idle {self.idle_timeout_seconds // 60} min"
+                    try:
+                        self.root.after(0, lambda: self._end_session(reason))
+                    except Exception:
+                        self._end_session(reason)
+
+
             if self.detection_info:
                 self._draw_detection_info(display_frame, self.detection_info)
 
@@ -2832,15 +2862,13 @@ class ScannerGUI:
                 pass
 
             try:
-                # Schedule canvas update on the main thread to avoid Tk threading issues
                 self.root.after(0, lambda f=display_frame: self._update_canvas(f))
             except Exception:
-                # Fallback: call directly (older behavior)
                 self._update_canvas(display_frame)
 
             time.sleep(0.03)
 
-        # Loop exited — release any remaining resources (stop_camera may have already done this).
+        # Loop exited — release any remaining resources (unchanged)
         if getattr(self, 'camera_plugin', None):
             plugin = self.camera_plugin
             self.camera_plugin = None
@@ -2848,6 +2876,7 @@ class ScannerGUI:
                 plugin.close()
             except Exception:
                 pass
+        """
         else:
             cam = getattr(self, 'camera', None)
             self.camera = None
@@ -2856,7 +2885,7 @@ class ScannerGUI:
                     cam.release()
                 except Exception:
                     pass
-        # Ensure buttons are in the correct state regardless of why the loop stopped.
+        """
         try:
             self.root.after(0, lambda: [
                 self.start_btn.configure(state=tk.NORMAL),
@@ -2865,104 +2894,69 @@ class ScannerGUI:
         except Exception:
             pass
 
-    def _normalize_brightness(self, frame):
-        """Normalize brightness using HSV median scaling to reduce flashes between frames."""
-        try:
-            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            h, s, v = cv2.split(hsv)
-            median_v = int(cv2.medianBlur(v, 5).mean())
-            if self._last_v_median is None:
-                self._last_v_median = median_v
-            # Smooth median to avoid oscillation
-            alpha = 0.1
-            self._last_v_median = int(alpha * median_v + (1 - alpha) * self._last_v_median)
-            if self._last_v_median <= 0:
-                return frame
-            factor = float(self._target_v) / float(self._last_v_median)
-            # Apply scaling and clip
-            v = cv2.multiply(v.astype('float32'), factor)
-            v = np.clip(v, 0, 255).astype('uint8')
-            hsv2 = cv2.merge([h, s, v])
-            out = cv2.cvtColor(hsv2, cv2.COLOR_HSV2BGR)
-            return out
-        except Exception:
-            return frame
+    def _detection_to_contour(self, detection, frame_shape):
+        """Cornelius returns normalized (0-1) corner coordinates — scale into
+        this frame's pixel space before treating them as a cv2 contour."""
+        corners = np.asarray(detection.corners, dtype=np.float32)
+        h, w = frame_shape[:2]
+        corners = corners * np.array([w, h], dtype=np.float32)
+        return corners.astype(np.int32).reshape((-1, 1, 2))
 
-    def _run_scan_thread(self, frame, card_approx):
-        """Run the heavy scan work in a background thread. GUI updates should be scheduled via root.after inside called functions."""
+    
+    def _run_scan_thread(self, frame_burst):
         try:
             try:
-                self._perform_scan(frame, card_approx)
+                self._perform_scan(frame_burst)
             except Exception as e:
-                # Schedule a thread-safe log
                 try:
                     self.root.after(0, lambda: self.log_status(f"Scan thread error: {e}", error=True))
                     self.root.after(0, lambda err=e: self.log_error('E304', str(err)))
                 except Exception:
                     pass
         finally:
-            # ensure flag cleared on completion
             try:
                 self._scan_in_progress = False
             except Exception:
                 pass
-            # Update last scan time AFTER the scan and any Arduino handshake completes
             try:
                 self.last_scan_time = time.time()
             except Exception:
                 pass
     
-    def manual_scan(self):
-        """Manual scan"""
-        if not self.running or self.current_frame is None:
-            self.log_status("Start camera first", error=True)
-            return
-        
-        card_approx = self.scanner._find_card_contour(self.current_frame)
-        if card_approx is not None:
-            self._perform_scan(self.current_frame, card_approx)
-        else:
-            self.log_status("✗ No card detected", error=True)
-            self.log_error('E203', 'manual_scan')
-    
-    def _perform_scan(self, frame, card_approx):
-        """Scan card"""
+    def _perform_scan(self, frame_burst):
+        """frame_burst: list of (frame, detection) tuples."""
         try:
+            # Use the sharpest frame for the saved scan image / pHash fallback.
+            best_frame, best_detection = max(frame_burst, key=lambda fd: getattr(fd[1], 'sharpness', 0))
+
             scan_image_path = None
             try:
-                warped = self.scanner._get_perspective_corrected_card(frame, card_approx)
+                warped = self.CVscanner.get_array_of_frame(best_frame, best_detection)
                 if warped is not None:
-                    # Ensure vertical orientation
-                    h, w = warped.shape[:2]
-                    if w > h:
-                        warped = cv2.rotate(warped, cv2.ROTATE_90_CLOCKWISE)
-                        h, w = warped.shape[:2]
-
-                    # Final sanity: vertical required
-                    if h > w:
-                        scans_dir = os.path.join('Collection', 'ScanImages')
-                        os.makedirs(scans_dir, exist_ok=True)
-                        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                        # product_id may not be known yet; fill after recognition if needed
-                        tmp_name = f"scan_{ts}_{int(time.time()*1000)}.jpg"
-                        scan_image_path = os.path.join(scans_dir, tmp_name)
-                        cv2.imwrite(scan_image_path, warped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-            except Exception as _e:
+                    scans_dir = os.path.join('Collection', 'ScanImages')
+                    os.makedirs(scans_dir, exist_ok=True)
+                    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+                    scan_image_path = os.path.join(scans_dir, f"scan_{ts}_{int(time.time()*1000)}.jpg")
+                    cv2.imwrite(scan_image_path, warped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            except Exception:
                 scan_image_path = None
 
             card_info = None
-            # Allow recognition plugin to handle recognition; fallback to built-in scanner
-            if getattr(self, 'recognition_plugin', None):
+            is_magic = getattr(self, 'active_game_key', None) == self.MAGIC_GAME_KEY
+            print(is_magic)
+            print(getattr(self, 'recognition_plugin', None))
+
+            if is_magic and getattr(self, 'recognition_plugin', None):
                 try:
-                    card_info = self.recognition_plugin.recognize(frame, card_approx, self.scanner)
+                    card_info = self.recognition_plugin.recognize(frame_burst)
                 except Exception as e:
                     self.log_status(f"Recognition plugin error: {e}", error=True)
                     self.log_error('E305', str(e))
 
             if not card_info:
-                card_info = self.scanner._process_card_from_contour(frame, card_approx)
+                contour = self._detection_to_contour(best_detection, best_frame.shape)
+                card_info = self.scanner._process_card_from_contour(best_frame, contour)
             
-            if not card_info:
                 self.detection_info = {'status': 'error', 'message': 'Not recognized', 'bin': 'RejectCard'}
                 self.log_error('E301')
                 return
@@ -2971,7 +2965,7 @@ class ScannerGUI:
             try:
                 if scan_image_path and os.path.exists(scan_image_path):
                     # If filename lacks product id, rename now that we know it
-                    pid = str(card_info.get('product_id') or card_info.get('UniqueID') or '').strip()
+                    pid = str(card_info.get('product_id') or card_info.get('UniqueID') or card_info.get("id") or '').strip()
                     if pid and ('scan_' in os.path.basename(scan_image_path)) and (pid not in os.path.basename(scan_image_path)):
                         try:
                             base = os.path.dirname(scan_image_path)
@@ -2998,15 +2992,6 @@ class ScannerGUI:
             except Exception:
                 pass
             
-            if self.scanner.track_inventory:
-                card_info = self.scanner.check_inventory(card_info)
-                if card_info == "RejectCard":
-                    self.detection_info = {'status': 'reject', 'message': 'In inventory', 'bin': 'RejectCard'}
-                    self.log_status("⊗ Already in inventory")
-                    if getattr(self.scanner, 'ser', None) or (getattr(self, 'arduino_plugin', None) and self.arduino_plugin.is_connected()):
-                        self._send_arduino("RejectCard")
-                    return
-            
             sorting_mode = self.sorting_var.get()
             try:
                 threshold = float(self.threshold_var.get())
@@ -3018,9 +3003,11 @@ class ScannerGUI:
             self.detection_info = {'status': 'success', 'card': card_info, 'bin': bin_result, 'sorting_mode': sorting_mode}
             
             name = card_info.get('name', 'Unknown')
-            game = card_info.get('game', 'Unknown')
+            if is_magic:
+                game = "Magic the Gathering"
+            else:
+                game = card_info.get('game', 'Unknown')
             confidence = card_info.get('confidence', 0)
-            price = card_info.get('market_price')
             
             self.log_status(f"✓ {name} ({game}) {confidence:.1f}% → {bin_result}")
             
@@ -3181,13 +3168,59 @@ class ScannerGUI:
         except Exception:
             pass
     
-    
+    def _finalize_session_to_master(self):
+        """Merge this session's scans into the master collection. Idempotent —
+        safe to call from both idle-timeout and on_close()."""
+        if self._session_finalized:
+            return
+        if self.scanner and self.scanner.collection_manager:
+            try:
+                self.scanner.collection_manager.append_session_to_master()  # confirm this matches your actual collection_manager method
+            except Exception as e:
+                self.log_error('E601', str(e))
+        self._session_finalized = True
+
+    def _end_session(self, reason):
+        self.log_status(f"⏸ Session ended ({reason})")
+        self._finalize_session_to_master()
+
+        # Safe to stop here: MoveCardToTray() blocks the Arduino's loop() until a pick/place
+        # cycle fully completes and returns to a resting position, and _perform_scan() blocks
+        # on that response before returning — so nothing can be "mid-motion" once the idle
+        # timer (driven off last card *detection*, not last scan) has had time to fire.
+        if self.machine_started and (getattr(self, 'arduino_plugin', None) or (self.scanner and getattr(self.scanner, 'ser', None))):
+            response = self._send_arduino("StopMachine")
+            if response and "OK" in response:
+                self.machine_started = False
+                self.machine_state_label.configure(text="● STOPPED", fg='#ff4444')
+                self.start_machine_btn.configure(state=tk.NORMAL)
+                self.stop_machine_btn.configure(state=tk.DISABLED)
+                self._update_controls_state()
+                self.log_status("✓ Machine STOPPED (idle timeout)")
+            else:
+                self.log_status("⚠ Idle timeout: failed to stop machine", error=True)
+                self.log_error('E406', 'idle-timeout StopMachine no OK')
+
+        # Reuse stop_camera() instead of duplicating its cleanup — this is what
+        # makes idle timeout behave exactly like the Stop button, including the
+        # camera_plugin release, button re-enable, and _last_display_frame reset.
+        self.stop_camera()
+
     def on_close(self):
-        """Cleanup"""
         self.running = False
         self.arduino_monitoring = False
         if self.camera:
             self.camera.release()
+        if getattr(self, 'arduino_plugin', None):
+            try:
+                self.arduino_plugin.close()
+            except Exception:
+                pass
+        if getattr(self, 'recognition_plugin', None):
+            try:
+                self.recognition_plugin.finalize_session_to_master() # TODO: Change this
+            except Exception as e:
+                print(e)
         if self.scanner:
             self.scanner.close()
         self.root.destroy()

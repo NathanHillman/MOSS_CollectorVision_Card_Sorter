@@ -6,12 +6,23 @@ class CameraPluginBase:
         """Open camera device. Return truthy on success."""
         raise NotImplementedError()
 
+    def is_open(self):
+        raise NotImplementedError()
+
     def read(self):
         """Read a frame. Return (ret, frame)."""
         raise NotImplementedError()
 
     def close(self):
         """Close device and cleanup."""
+        raise NotImplementedError()
+
+    def set_autofocus(self, enabled: bool):
+        """Turn on/off camera's autofocus feature"""
+        raise NotImplementedError()
+
+    def set_focus(self, value):
+        """Tell the camera to have a particular focal point."""
         raise NotImplementedError()
 
 
@@ -34,6 +45,10 @@ class ArduinoPluginBase:
 
     def send(self, cmd):
         """Send a command and return a response (or None)."""
+        raise NotImplementedError()
+
+    def wait_for_arduino(self, timeout=10) -> bool:
+        """After starting Serial, wait for Arduino boot sequence to finish."""
         raise NotImplementedError()
 
     def close(self):
