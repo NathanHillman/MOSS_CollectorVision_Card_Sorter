@@ -200,7 +200,7 @@ void setup() {
 }
 
 void loop() {
-  //Assign some initial tray values that are reservedhnh
+  //Assign some initial tray values that are reserved
   if (trays[34].assignedTrayValue != "OverflowTray") {trays[34].assignedTrayValue = "OverflowTray";} //Assign some initial tray values that are reserved
   if (trays[33].assignedTrayValue != "RejectCard") {trays[33].assignedTrayValue = "RejectCard";}
 
@@ -275,7 +275,7 @@ void pick(long steps, byte Release) {
   //  suction cups to top of tray. 
   // Thus, however far we are from the endstop, subtract the 58 mm from it to know how far
   //  to get up to top of tray. Add 20 mm for clearance, and if somehow we mess up so badly in 
-  //  50 attemps (how long until a homing), we deserve to fail.
+  //  50 attempts (how long it is until a homing), we deserve to fail.
   long steps_up_to_go = steps_away_from_z_endstop - (38 * Zcal);
   if (Release == 0) {
 retrypickup:
@@ -640,5 +640,4 @@ void ReadRange(byte var1) {
     Serial.println(range[var1]);
     Serial.println("Done with both TOF sensors.");
   #endif
-  
 }

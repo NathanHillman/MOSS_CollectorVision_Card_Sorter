@@ -7,3 +7,6 @@ Schedule a program to run every day to download TCGCSV prices for that day and u
 
 Have a potential workflow accepts duplicates up to a certain #, then starts rejecting.
 
+Rely primarily on the Open TCG API, but when that is not working, divert to TCGCSV. 
+    - This should be seen/recognized in the updating of price details. Adjust some sort of 
+        environment variable to adjust the 

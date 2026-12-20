@@ -35,3 +35,4 @@ class Plugin(RecognitionPluginBase):
             return None
 
     def finalize_session_to_master():
+        pass
