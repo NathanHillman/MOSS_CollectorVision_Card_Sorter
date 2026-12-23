@@ -8,38 +8,22 @@ Features: Live camera, CSV export, Arduino monitoring/control
 # ---------------------------------------------------------------------------
 def _ensure_packages():
     import sys, subprocess
-    _REQUIRED = [
-        "cv2:opencv-python",
-        "numpy:numpy",
-        "PIL:Pillow",
-        "requests:requests",
-        "qrcode:qrcode",
-        "imagehash:imagehash",
-        "truststore:truststore",
-    ]
-    missing = []
-    for spec in _REQUIRED:
-        mod, pkg = spec.split(":")
-        try:
-            __import__(mod)
-        except ImportError:
-            missing.append(pkg)
-    for pkg in missing:
-        try:
-            print(f"[startup] Installing {pkg}...", flush=True)
-            subprocess.check_call(
-                [sys.executable, "-m", "pip", "install", "--quiet", "--no-input", pkg]
-            )
-        except Exception as e:
-            print(f"[startup] Warning: could not install {pkg}: {e}", flush=True)
+    from pathlib import Path
+
+    req_file = Path(__file__).resolve().with_name("requirements.txt")
+    if not req_file.exists():
+        print(f"[startup] Warning: {req_file} not found", flush=True)
+        return
+
+    try:
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--no-input",
+             "-r", str(req_file)]
+        )
+    except subprocess.CalledProcessError as e:
+        print(f"[startup] Warning: could not install requirements: {e}", flush=True)
+
 _ensure_packages()
-# Inject Windows/macOS/Linux native certificate store so that HTTPS requests
-# succeed even when the server's intermediate CA is missing from certifi.
-try:
-    import truststore
-    truststore.inject_into_ssl()
-except Exception:
-    pass
 # ---------------------------------------------------------------------------
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
@@ -49,26 +33,11 @@ from PIL import Image, ImageTk
 import threading
 import numpy as np
 import time
-import csv
 from datetime import datetime
-from optimized_scanner import OptimizedCardScanner
-import qrcode
-import io
-import requests
-import urllib.parse
-import sqlite3
-import glob
 from error_codes import ERROR_CODES, lookup as _ec_lookup, format_log as _elog
-from collections import deque
-
-# Plugin support
-try:
-    from plugins.loader import PluginManager
-except Exception:
-    PluginManager = None
-
-# Import Cornelius and Milo
-from collectorVision_mtg_recognizer import CollectorVisionScanner
+from backends.arduino_backend import ArduinoBackend
+from backends.collectorVision_backend import CollectorVisionScanner
+from backends.camera_backend import CameraBackend
 
 # All globals
 from global_variables import *
@@ -79,16 +48,6 @@ class ScannerGUI:
         # Create a copy of the global dict for pruning purposes
         self.hard_code_game_ids = HARD_CODE_GAME_IDS
 
-        # Prune any hard-coded game mappings that correspond to games with load=0
-        try:
-            self._prune_hardcoded_map()
-        except Exception:
-            pass
-        # Scan local recognition_data for available DBs
-        try:
-            self._scan_local_recognition_files()
-        except Exception:
-            self.available_game_ids = set()
         self.root = root
         self.root.title("Card Scanner Pro - Enhanced Control Interface")
         self.root.geometry("1800x1000")
@@ -100,8 +59,6 @@ class ScannerGUI:
         self.title_font = ('Segoe UI', 12, 'bold')
         
         # Scanner & camera
-        self.scanner = None
-        self.camera = None
         self.running = False
         self.auto_scan = True
         self.auto_scan_var = tk.BooleanVar(value=True)
@@ -111,24 +68,17 @@ class ScannerGUI:
         # Detection state
         self.current_frame = None
         self.detection_info = None
-        # Prevent overlapping scans
-        self._scan_in_progress = False
-        # Exposure normalization state (to reduce flashing)
-        self._last_v_median = None
+        self._scan_in_progress = False # Prevent overlapping scans
+        self._last_v_median = None # Exposure normalization state (to reduce flashing)
         self._target_v = 120
         
-        # Collection settings (for SKU support)
+        # TODO: Edit these Collection settings (for SKU support)
         self.collection_enabled = True
         self.default_condition = tk.StringVar(value="Near Mint")
         self.default_language = tk.StringVar(value="EN")
         self.default_foil = tk.BooleanVar(value=False)
         self.auto_save_mode = tk.BooleanVar(value=True)  # Auto-save without prompts
         self.export_format = tk.StringVar(value="TCGTraders")  # TCGTraders or TCGPlayer
-        
-        # Match backend settings (pHash only)
-        # - PHASH_RGB: per-channel RGB pHash matching
-        # - PHASH_GRAY: grayscale pHash matching
-        self.vector_backend = tk.StringVar(value="PHASH_RGB")
 
         # Matching strictness controls (adjustable via GUI)
         self.match_threshold_var = tk.IntVar(value=90)
@@ -154,46 +104,16 @@ class ScannerGUI:
         self._error_badge_var = tk.StringVar(value="")
 
         self._setup_gui()
-        # Prompt to download unified_card_database.db and load allowed game ids
-        try:
-            self._ensure_unified_db_prompt()
-        except Exception:
-            pass
 
-        # Plugin manager: discover optional camera/recognition/arduino plugins
-        self.plugin_manager = None
-        self.camera_plugin = None
-        self.recognition_plugin = None
-        self.arduino_plugin = None
-        if PluginManager is not None:
-            try:
-                self.plugin_manager = PluginManager()
-                self.plugin_manager.discover_plugins()
-                self.camera_plugin = self.plugin_manager.get_plugin('camera')
-                self.recognition_plugin = self.plugin_manager.get_plugin('recognition')
-                self.arduino_plugin = self.plugin_manager.get_plugin('arduino')
-                self.log_status(f"Plugins loaded: {', '.join(self.plugin_manager.plugins.keys())}")
-            except Exception as e:
-                self.log_status(f"Plugin loader error: {e}", error=True)
-                self.log_error('E108', str(e))
-
-        # Initialize the optimized_scanner and the CollectorVisionScanner
-        self._init_scanner()
-        self.CVscanner = CollectorVisionScanner(min_sharpness=0.05)
-        self.active_game_key = "Magic: The Gathering"  # <-- thread-safe mirror for _perform_scan
-        self.MAGIC_GAME_KEY = "Magic: The Gathering"
-
+        # Initialize backends for camera, recognition, and Arduino
+        self.camera_backend = CameraBackend()
+        self.recognition_backend = CollectorVisionScanner(CAMERA_INDEX, NUM_FRAMES_TO_CAPTURE, MIN_SHARPNESS, MIN_MATCH_THRESHOLD)
+        self.arduino_backend = ArduinoBackend()
+        
         # The number of seconds it takes of no card being detected before shutting down
         self.last_card_seen_time = 0
         self.idle_timeout_seconds = 300  # overwritten from the GUI var at start_camera()
         self._session_finalized = True   # nothing to finalize until a session actually starts
-
-        # Start a lightweight poll to detect combobox changes on platforms where events may not fire
-        try:
-            self._last_game_var = self.game_var.get()
-            self.root.after(500, self._poll_game_var)
-        except Exception:
-            pass
 
 
     def _setup_gui(self):
@@ -231,19 +151,6 @@ class ScannerGUI:
         export_tab = tk.Frame(self.notebook, bg='#1e1e1e')
         self.notebook.add(export_tab, text='📊 Export')
         self._setup_export_tab(export_tab)
-        
-        # Tab 5: QR Codes
-        qr_tab = tk.Frame(self.notebook, bg='#1e1e1e')
-        self.notebook.add(qr_tab, text='📱 Join Us')
-        self._setup_qr_tab(qr_tab)
-
-        # Tab 6: Downloads (server-hosted recognition DBs)
-        downloads_tab = tk.Frame(self.notebook, bg='#1e1e1e')
-        self.notebook.add(downloads_tab, text='⬇️ Downloads')
-        try:
-            self._setup_downloads_tab(downloads_tab)
-        except Exception as _e:
-            tk.Label(downloads_tab, text=f"Downloads tab error: {_e}", bg='#1e1e1e', fg='#ff4444').pack(pady=20)
 
         # Tab 7: Tutorial / How To Use
         tutorial_tab = tk.Frame(self.notebook, bg='#1e1e1e')
@@ -254,7 +161,10 @@ class ScannerGUI:
         self._troubleshooting_tab = tk.Frame(self.notebook, bg='#1e1e1e')
         self.notebook.add(self._troubleshooting_tab, text='🔧 Troubleshoot')
         self._setup_troubleshooting_tab(self._troubleshooting_tab)
-        
+
+    #
+    # No change necessary
+    #
     def _setup_camera_panel(self, parent):
         """Setup camera feed panel"""
         tk.Label(parent, text="LIVE CAMERA FEED", bg='#1e1e1e', fg='#ffffff', 
@@ -329,15 +239,19 @@ class ScannerGUI:
         self.condition_combo = ttk.Combobox(cond_frame, textvariable=self.default_condition, 
                                             values=conditions, state='readonly', width=16, font=('Arial', 8))
         self.condition_combo.pack(side=tk.LEFT, padx=3)
+
+        # ------------------------------------------------------
+        # TODO: THIS IS WHAT NEEDS TO CHANGE ON A GAME BY GAME BASIS
+        # ------------------------------------------------------
         
-        # Default Language
+        """# Default Language
         lang_frame = tk.Frame(coll_frame, bg='#1a1a1a')
         lang_frame.pack(fill=tk.X, pady=3, padx=8)
         tk.Label(lang_frame, text="Language:", bg='#1a1a1a', fg='#fff', font=('Arial', 9)).pack(side=tk.LEFT, padx=3)
         languages = ["EN", "JP", "FR", "DE", "IT", "ES", "PT", "KO", "CN"]
         self.language_combo = ttk.Combobox(lang_frame, textvariable=self.default_language,
                                           values=languages, state='readonly', width=16, font=('Arial', 8))
-        self.language_combo.pack(side=tk.LEFT, padx=3)
+        self.language_combo.pack(side=tk.LEFT, padx=3)"""
         
         # Default Foil and Auto-Save
         checks_frame = tk.Frame(coll_frame, bg='#1a1a1a')
@@ -349,7 +263,7 @@ class ScannerGUI:
                       variable=self.auto_save_mode, bg='#1a1a1a', fg='#fff',
                       selectcolor='#404040', font=('Arial', 8, 'bold')).pack(side=tk.LEFT, padx=5)
         
-        # Match Backend Selection (pHash only)
+        """# Match Backend Selection (pHash only)
         self._section_label(frame, "MATCH BACKEND")
         backend_frame = tk.Frame(frame, bg='#1a1a1a', relief=tk.SUNKEN, bd=1)
         backend_frame.pack(fill=tk.X, padx=20, pady=3)
@@ -383,7 +297,7 @@ class ScannerGUI:
         # Backend status
         self.backend_status = tk.Label(backend_frame, text="✅ pHash (RGB channels)",
                                        bg='#1a1a1a', fg='#00ff00', font=('Arial', 8))
-        self.backend_status.pack(pady=3)
+        self.backend_status.pack(pady=3)"""
 
         # Matching strictness controls
         match_frame = tk.Frame(backend_frame, bg='#1a1a1a')
@@ -526,7 +440,10 @@ class ScannerGUI:
         self.status_text.configure(yscrollcommand=status_scroll.set)
         self.status_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         status_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-    
+
+    #
+    # No change necessary
+    #
     def _setup_arduino_tab(self, parent):
         """Setup Arduino control tab"""
         canvas = tk.Canvas(parent, bg='#1e1e1e', highlightthickness=0)
@@ -681,49 +598,12 @@ class ScannerGUI:
         tk.Label(steps_row, text="(per button press)", bg='#1a1a1a', fg='#666', font=('Arial', 8)).pack(side=tk.LEFT, padx=(6, 0))
         self.movement_buttons.append(steps_entry)  # disable during machine run
         
-        # Parameters - compact 2-column layout
-        self._section_label(frame, "PARAMETERS")
-        params_container = tk.Frame(frame, bg='#1a1a1a', relief=tk.SUNKEN, bd=1)
-        params_container.pack(fill=tk.X, padx=20, pady=5)
-        
-        params_frame = tk.Frame(params_container, bg='#1a1a1a')
-        params_frame.pack(pady=5, padx=5)
-        
-        self.param_vars = {}
-        params = [
-            ("Speed", "speed", "700"), ("Z Spd", "zspeed", "75"),
-            ("Z E Spd", "zespeed", "120"), ("X Cal", "xcal", "350"),
-            ("Y Cal", "ycal", "475"), ("Z Cal", "zcal", "140"),
-            ("Pick", "pickup_thresh", "40"), ("Release", "release_thresh", "40"),
-            ("Home", "hcc", "10"), ("Y Cor", "ycc", "1"), ("X Cor", "xcc", "0")
-        ]
-        
-        for i, (label, key, default) in enumerate(params):
-            row = i // 2
-            col = (i % 2) * 2
-            
-            tk.Label(params_frame, text=f"{label}:", bg='#1a1a1a', fg='#aaa', 
-                    font=('Arial', 8), width=8, anchor=tk.W).grid(row=row, column=col, sticky=tk.W, padx=2, pady=1)
-            
-            var = tk.StringVar(value=default)
-            self.param_vars[key] = var
-            tk.Entry(params_frame, textvariable=var, width=6, bg='#404040', 
-                    fg='#fff', insertbackground='#fff', font=('Arial', 8)).grid(row=row, column=col+1, padx=2, pady=1)
-        
-        # Parameter sync buttons
-        btn_frame = tk.Frame(params_container, bg='#1a1a1a')
-        btn_frame.pack(pady=5)
-        
-        self.upload_params_btn = tk.Button(btn_frame, text="📤 Upload", command=self.upload_params,
-                 bg='#4CAF50', fg='white', font=('Arial', 8, 'bold'),
-                 padx=10, pady=3, cursor='hand2', relief=tk.FLAT)
-        self.upload_params_btn.pack(side=tk.LEFT, padx=2)
-        
-        self.fetch_params_btn = tk.Button(btn_frame, text="📥 Fetch", command=self.fetch_params,
-                 bg='#2196F3', fg='white', font=('Arial', 8, 'bold'),
-                 padx=10, pady=3, cursor='hand2', relief=tk.FLAT)
-        self.fetch_params_btn.pack(side=tk.LEFT, padx=2)
-    
+        # No more dinking with parameters. I mess with stuff on the backend, frontend users have
+        #  no need to tinnker.
+
+    #
+    # TODO: Change this to my own style of exporting
+    #
     def _setup_export_tab(self, parent):
         """Setup export & statistics tab"""
         canvas = tk.Canvas(parent, bg='#1e1e1e', highlightthickness=0)
@@ -814,579 +694,6 @@ class ScannerGUI:
         self.scan_table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         table_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
-    
-    def _setup_qr_tab(self, parent):
-        """Setup QR codes for Discord and Website"""
-        # Main frame
-        frame = tk.Frame(parent, bg='#1e1e1e')
-        frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
-        
-        # Title
-        tk.Label(frame, text="🎮 Join Our Community", bg='#1e1e1e', fg='#ffffff',
-                font=('Segoe UI', 16, 'bold')).pack(pady=(0, 20))
-        
-        # Container for both QR codes side by side
-        qr_container = tk.Frame(frame, bg='#1e1e1e')
-        qr_container.pack(expand=True)
-        
-        # Discord Section (LEFT)
-        discord_frame = tk.Frame(qr_container, bg='#2b2b2b', relief=tk.RAISED, borderwidth=2)
-        discord_frame.pack(side=tk.LEFT, padx=20, pady=10)
-        
-        tk.Label(discord_frame, text="Discord", bg='#2b2b2b', fg='#7289DA',
-                font=('Segoe UI', 13, 'bold')).pack(pady=(10, 8))
-        
-        # Generate Discord QR code
-        discord_qr = qrcode.QRCode(version=1, box_size=8, border=2)
-        discord_qr.add_data("https://discord.com/invite/2gNWpV6UjW")
-        discord_qr.make(fit=True)
-        discord_img = discord_qr.make_image(fill_color="#7289DA", back_color="white")
-        
-        # Convert to PhotoImage
-        discord_img = discord_img.resize((200, 200), Image.Resampling.LANCZOS)
-        discord_photo = ImageTk.PhotoImage(discord_img)
-        
-        qr_label = tk.Label(discord_frame, image=discord_photo, bg='#2b2b2b')
-        qr_label.image = discord_photo  # Keep reference
-        qr_label.pack(pady=10)
-        
-        tk.Label(discord_frame, text="Join our server", 
-                bg='#2b2b2b', fg='#cccccc', font=('Segoe UI', 9)).pack(pady=(0, 10))
-        
-        # Website Section (RIGHT)
-        website_frame = tk.Frame(qr_container, bg='#2b2b2b', relief=tk.RAISED, borderwidth=2)
-        website_frame.pack(side=tk.LEFT, padx=20, pady=10)
-        
-        tk.Label(website_frame, text="TCGTraders.app", bg='#2b2b2b', fg='#4CAF50',
-                font=('Segoe UI', 13, 'bold')).pack(pady=(10, 8))
-        
-        # Generate Website QR code
-        website_qr = qrcode.QRCode(version=1, box_size=8, border=2)
-        website_qr.add_data("https://www.tcgtraders.app/")
-        website_qr.make(fit=True)
-        website_img = website_qr.make_image(fill_color="#4CAF50", back_color="white")
-        
-        # Convert to PhotoImage
-        website_img = website_img.resize((200, 200), Image.Resampling.LANCZOS)
-        website_photo = ImageTk.PhotoImage(website_img)
-        
-        qr_label2 = tk.Label(website_frame, image=website_photo, bg='#2b2b2b')
-        qr_label2.image = website_photo  # Keep reference
-        qr_label2.pack(pady=10)
-        
-        tk.Label(website_frame, text="Visit our site", 
-                bg='#2b2b2b', fg='#cccccc', font=('Segoe UI', 9)).pack(pady=(0, 10))
-        
-        # Footer
-        footer = tk.Label(frame, text="📱 Scan with your phone camera to visit", 
-                         bg='#1e1e1e', fg='#888888', font=('Segoe UI', 9, 'italic'))
-        footer.pack(pady=(30, 0))
-
-    def _setup_downloads_tab(self, parent):
-        """Setup Downloads tab for fetching recognition DBs from server"""
-        frame = tk.Frame(parent, bg='#1e1e1e')
-        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
-
-        # ── top controls row ──────────────────────────────────────────────
-        top = tk.Frame(frame, bg='#1e1e1e')
-        top.pack(fill=tk.X, pady=(0, 4))
-
-        tk.Label(top, text="Server:", bg='#1e1e1e', fg='#aaa', font=('Arial', 9)).pack(side=tk.LEFT)
-        self.download_server_var = tk.StringVar(value="https://www.tcgtraders.app:443")
-        tk.Entry(top, textvariable=self.download_server_var, width=44, bg='#404040', fg='#fff',
-                 insertbackground='#fff', font=('Arial', 9)).pack(side=tk.LEFT, padx=6)
-        self.allow_self_signed_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(top, text="Bypass SSL", variable=self.allow_self_signed_var,
-                       bg='#1e1e1e', fg='#aaa', selectcolor='#2b2b2b', font=('Arial', 8)).pack(side=tk.LEFT, padx=4)
-        self.ca_bundle_var = tk.StringVar(value="")
-        tk.Button(top, text="↺ Refresh", command=self._refresh_download_list,
-                  bg='#2196F3', fg='white', font=('Arial', 9), padx=8).pack(side=tk.RIGHT)
-
-        # ── unified DB row ────────────────────────────────────────────────
-        db_row = tk.Frame(frame, bg='#1a1a1a', relief=tk.SUNKEN, bd=1)
-        db_row.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(db_row, text="unified_card_database.db", bg='#1a1a1a', fg='#fff',
-                 font=('Arial', 9)).pack(side=tk.LEFT, padx=8, pady=4)
-        tk.Button(db_row, text="⬇ Download", bg='#4CAF50', fg='white', font=('Arial', 9),
-                  command=lambda: self._start_download('unified_card_database.db')).pack(side=tk.RIGHT, padx=8, pady=4)
-
-        # ── scrollable game grid ──────────────────────────────────────────
-        pg_container = tk.Frame(frame, bg='#1e1e1e')
-        pg_container.pack(fill=tk.BOTH, expand=True)
-
-        pg_canvas = tk.Canvas(pg_container, bg='#1e1e1e', highlightthickness=0)
-        pg_scroll = ttk.Scrollbar(pg_container, orient='vertical', command=pg_canvas.yview)
-        self.games_frame = tk.Frame(pg_canvas, bg='#1e1e1e')
-        self.games_frame.bind('<Configure>', lambda e: pg_canvas.configure(scrollregion=pg_canvas.bbox('all')))
-        pg_canvas.create_window((0, 0), window=self.games_frame, anchor='nw')
-        pg_canvas.configure(yscrollcommand=pg_scroll.set)
-        pg_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        pg_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        # mouse-wheel scrolling
-        pg_canvas.bind('<Enter>', lambda e: pg_canvas.bind_all('<MouseWheel>',
-            lambda ev: pg_canvas.yview_scroll(int(-1 * (ev.delta / 120)), 'units')))
-        pg_canvas.bind('<Leave>', lambda e: pg_canvas.unbind_all('<MouseWheel>'))
-
-        # ── status bar ────────────────────────────────────────────────────
-        self.download_status_label = tk.Label(frame, text="", bg='#1e1e1e', fg='#4CAF50', font=('Arial', 9))
-        self.download_status_label.pack(pady=(4, 0))
-
-        try:
-            self._refresh_download_list()
-        except Exception:
-            pass
-
-    def _start_download(self, filename):
-        """Start a download for a given filename (spawns thread)."""
-        if not filename:
-            return
-        # create a small progress window
-        try:
-            prog_win = tk.Toplevel(self.root)
-            prog_win.title(f"Downloading {filename}")
-            prog_win.geometry("400x90")
-            prog_win.transient(self.root)
-            prog_win.grab_set()
-            tk.Label(prog_win, text=f"Downloading {filename}...").pack(pady=(8,4))
-            pb = ttk.Progressbar(prog_win, orient='horizontal', length=360, mode='determinate')
-            pb.pack(padx=12, pady=(0,8))
-            status_lbl = tk.Label(prog_win, text="Starting...", anchor='w')
-            status_lbl.pack(fill='x', padx=12)
-        except Exception:
-            prog_win = None
-            pb = None
-            status_lbl = None
-
-        thr = threading.Thread(target=self._download_file_thread, args=(filename, prog_win, pb, status_lbl), daemon=True)
-        thr.start()
-
-    def _refresh_download_list(self):
-        """Populate game grid with one button per game (3-column grid)."""
-        try:
-            games_frame = self.games_frame
-        except AttributeError:
-            return  # tab not yet set up
-        for child in games_frame.winfo_children():
-            try:
-                child.destroy()
-            except Exception:
-                pass
-
-        # Build game list ------------------------------------------------
-        game_rows = []  # list of (display_name, game_id_str)
-        allowed = set(getattr(self, 'allowed_game_ids', set()))
-
-        scanner_games = self.scanner and getattr(self.scanner, 'games', None)
-        if scanner_games:
-            for game_key, info in sorted(scanner_games.items(), key=lambda x: x[0]):
-                display = info.get('display_name') or game_key
-                gid = str(info.get('id') or self.hard_code_game_ids.get(display, game_key))
-                game_rows.append((display, gid))
-        else:
-            unified_path = getattr(self, 'unified_db_path', None) or os.path.join(
-                os.path.dirname(__file__), 'recognition_data', 'unified_card_database.db')
-            if os.path.exists(unified_path):
-                try:
-                    conn = sqlite3.connect(unified_path)
-                    cur = conn.cursor()
-                    cur.execute("PRAGMA table_info(games)")
-                    cols = [r[1] for r in cur.fetchall()]
-                    id_col = next((c for c in ('id', 'game_id', 'game') if c in cols), None)
-                    name_col = next((c for c in ('name', 'display_name', 'game_name') if c in cols), None)
-                    if id_col and name_col:
-                        cur.execute(f"SELECT {id_col}, {name_col} FROM games WHERE load = 1 ORDER BY {name_col}")
-                        for row in cur.fetchall():
-                            game_rows.append((str(row[1]), str(row[0])))
-                    conn.close()
-                except Exception:
-                    pass
-
-        if allowed:
-            game_rows = [(d, g) for d, g in game_rows if g in allowed]
-
-        if not game_rows:
-            tk.Label(games_frame, text="Download unified_card_database.db first, then click \u21ba Refresh",
-                     bg='#1e1e1e', fg='#888', font=('Arial', 9), wraplength=500).grid(
-                         row=0, column=0, columnspan=3, pady=20, padx=10)
-            return
-
-        # Render 3-column grid -------------------------------------------
-        COLS = 3
-        for idx, (display, gid) in enumerate(game_rows):
-            row_i, col_i = divmod(idx, COLS)
-            # check if already downloaded
-            try:
-                local = os.path.join(os.path.dirname(__file__), 'recognition_data', f'phash_cards_{gid}.db')
-                have = os.path.exists(local)
-            except Exception:
-                have = False
-            btn_bg = '#1a472a' if have else '#1e3a5f'
-            btn_fg = '#88ff88' if have else '#ffffff'
-            label = f"{display}\n{'downloaded' if have else 'pHash DB'}"
-            try:
-                btn = tk.Button(
-                    games_frame,
-                    text=label,
-                    bg=btn_bg, fg=btn_fg,
-                    font=('Arial', 8),
-                    width=20, height=2,
-                    wraplength=130,
-                    justify=tk.CENTER,
-                    relief=tk.RAISED, bd=1,
-                    cursor='hand2',
-                    command=(lambda fn=f'phash_cards_{gid}.db': self._start_download(fn))
-                )
-                btn.grid(row=row_i, column=col_i, padx=4, pady=4, sticky='nsew')
-            except Exception:
-                pass
-
-        for c in range(COLS):
-            try:
-                games_frame.columnconfigure(c, weight=1)
-            except Exception:
-                pass
-
-    def _prune_hardcoded_map(self):
-        """Remove entries from hard_code_game_ids where games.load = 0 in the unified DB."""
-        try:
-            _db = os.path.join(os.path.dirname(__file__), 'recognition_data', 'unified_card_database.db')
-            if not os.path.exists(_db):
-                return
-            conn = sqlite3.connect(_db)
-            cur = conn.cursor()
-            cur.execute("SELECT name FROM games WHERE load = 0")
-            rows = cur.fetchall()
-            conn.close()
-            remove_names = {r[0] for r in rows}
-            for name in list(self.hard_code_game_ids.keys()):
-                if name in remove_names:
-                    del self.hard_code_game_ids[name]
-        except Exception:
-            # don't fail GUI startup if DB not present or query fails
-            return
-
-    def _scan_local_recognition_files(self):
-        """Scan local recognition_data directory for available recognition DBs and store numeric ids."""
-        base = os.path.join(os.path.dirname(__file__), 'recognition_data')
-        ids = set()
-        names = set()
-        if not os.path.isdir(base):
-            self.available_game_ids = set()
-            return
-        for path in glob.glob(os.path.join(base, '*')):
-            name = os.path.basename(path)
-            # patterns: phash_cards_{id}.db (pHash-only mode)
-            for prefix in ('phash_cards_',):
-                if name.startswith(prefix):
-                    rest = name[len(prefix):]
-                    gid = rest.split('.')[0]
-                    ids.add(gid)
-                    names.add(gid.lower())
-        # store both numeric ids and extracted name tokens (lowercased)
-        self.available_game_ids = ids
-        self.available_game_names = names
-
-    def _ensure_unified_db_prompt(self):
-        """Ensure the unified_card_database.db exists locally; prompt to download if missing."""
-        base = os.path.join(os.path.dirname(__file__), 'recognition_data')
-        os.makedirs(base, exist_ok=True)
-        local = os.path.join(base, 'unified_card_database.db')
-        try:
-            if os.path.exists(local):
-                self._load_allowed_game_ids_from_unified_db(local)
-                return
-            # ask user to download
-            do = messagebox.askyesno("Download DB", "Local unified_card_database.db not found. Download from server now?")
-            if not do:
-                return
-            # start non-blocking download using same UI path so progress is shown
-            self._start_download('unified_card_database.db')
-        except Exception:
-            return
-
-    def _download_unified_db_blocking(self, dest_path):
-        """Download unified_card_database.db synchronously into dest_path. Returns True on success."""
-        server = getattr(self, 'download_server_var', tk.StringVar(value='https://www.tcgtraders.app:443')).get().rstrip('/')
-        # Try multiple endpoints in order: recognition_data, download fallback, root file
-        endpoints = [
-            'recognition_data/unified_card_database.db',
-            'download/unified_card_database.db',
-            'unified_card_database.db'
-        ]
-        # Determine SSL verification behavior
-        verify_param = True
-        ca_path = (getattr(self, 'ca_bundle_var', tk.StringVar(value='')).get() or '').strip()
-        allow_self = bool(getattr(self, 'allow_self_signed_var', tk.BooleanVar(value=False)).get())
-        if ca_path:
-            if not os.path.exists(ca_path):
-                messagebox.showerror("Download Error", f"CA bundle not found: {ca_path}")
-                return False
-            verify_param = ca_path
-        elif allow_self:
-            try:
-                import urllib3
-                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            except Exception:
-                pass
-            verify_param = False
-
-        tried = []
-        try:
-            self.download_status_label.config(text=f"Downloading unified DB...")
-        except Exception:
-            pass
-        for ep in endpoints:
-            url = urllib.parse.urljoin(server + '/', ep)
-            tried.append(url)
-            try:
-                resp = requests.get(url, stream=True, timeout=120, verify=verify_param)
-            except Exception as e:
-                # network/SSL error — stop and show error
-                try:
-                    self.log_error('E701', str(e))
-                    messagebox.showerror("Download Error", f"Error contacting {url}: {e}")
-                    self.download_status_label.config(text="")
-                except Exception:
-                    pass
-                return False
-
-            if resp.status_code == 200:
-                try:
-                    with open(dest_path, 'wb') as fh:
-                        for chunk in resp.iter_content(chunk_size=65536):
-                            if chunk:
-                                fh.write(chunk)
-                    try:
-                        self.download_status_label.config(text=f"Saved: {dest_path}")
-                        messagebox.showinfo("Download Complete", f"Saved to {dest_path}")
-                    except Exception:
-                        pass
-                    return True
-                except Exception as e:
-                    try:
-                        self.log_error('E704', str(e))
-                        messagebox.showerror("Save Error", str(e))
-                        self.download_status_label.config(text="")
-                    except Exception:
-                        pass
-                    return False
-            # if 404, try next endpoint; otherwise report and stop
-            if resp.status_code == 404:
-                continue
-            else:
-                try:
-                    self.log_error('E702', f'HTTP {resp.status_code} {url}')
-                    messagebox.showerror("Download Failed", f"Server returned {resp.status_code} for {url}")
-                    self.download_status_label.config(text="")
-                except Exception:
-                    pass
-                return False
-
-        # All endpoints tried and not found
-        try:
-            self.log_error('E702', 'all endpoints 404: ' + ', '.join(tried))
-            messagebox.showerror("Download Failed", f"File not found on server. Tried:\n" + "\n".join(tried))
-            self.download_status_label.config(text="")
-        except Exception:
-            pass
-        return False
-
-    def _load_allowed_game_ids_from_unified_db(self, path=None):
-        """Load set of game ids where games.load = 1 from the unified DB at path."""
-        candidates = []
-        if path:
-            candidates.append(path)
-        # also try repository root fallback
-        candidates.append(os.path.join(os.path.dirname(__file__), 'unified_card_database.db'))
-        for p in candidates:
-            if not os.path.exists(p):
-                continue
-            try:
-                conn = sqlite3.connect(p)
-                cur = conn.cursor()
-                # detect column name for id
-                cur.execute("PRAGMA table_info(games)")
-                cols = [r[1] for r in cur.fetchall()]
-                id_col = None
-                for name in ('id', 'game_id', 'game'):
-                    if name in cols:
-                        id_col = name
-                        break
-                if not id_col:
-                    conn.close()
-                    continue
-                q = f"SELECT {id_col} FROM games WHERE load = 1"
-                cur.execute(q)
-                rows = cur.fetchall()
-                conn.close()
-                ids = {str(r[0]) for r in rows}
-                self.allowed_game_ids = ids
-                # remember the unified DB path for later queries
-                try:
-                    self.unified_db_path = p
-                except Exception:
-                    self.unified_db_path = None
-                return ids
-            except Exception:
-                continue
-        # no DB found or query failed
-        self.allowed_game_ids = set()
-        self.unified_db_path = None
-        return set()
-
-    # listbox-based download helper removed; use per-file buttons instead
-
-    def _download_file_thread(self, filename, prog_win=None, progress_bar=None, status_label=None):
-        """Download file from server and save into recognition_data/. Supports progress updates to provided widgets."""
-        server = self.download_server_var.get().rstrip('/')
-        endpoints = [
-            f"recognition_data/{filename}",
-            f"download/{filename}",
-            filename
-        ]
-        try:
-            self.root.after(0, lambda: self.download_status_label.config(text=f"Downloading {filename}..."))
-            # Determine SSL verification behavior
-            verify_param = True
-            ca_path = (self.ca_bundle_var.get() or '').strip()
-            allow_self = bool(self.allow_self_signed_var.get())
-            if ca_path:
-                if not os.path.exists(ca_path):
-                    self.root.after(0, lambda: messagebox.showerror("Download Error", f"CA bundle not found: {ca_path}"))
-                    self.root.after(0, lambda: self.download_status_label.config(text=""))
-                    return
-                verify_param = ca_path
-            elif allow_self:
-                try:
-                    import urllib3
-                    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-                except Exception:
-                    pass
-                verify_param = False
-
-            # try endpoints in order
-            tried = []
-            success = False
-            dest_path = None
-            for ep in endpoints:
-                url = urllib.parse.urljoin(server + '/', ep)
-                tried.append(url)
-                try:
-                    r = requests.get(url, stream=True, timeout=60, verify=verify_param)
-                except Exception as e:
-                    # network/SSL error: report and stop
-                    self.root.after(0, lambda err=e: self.log_error('E701', str(err)))
-                    self.root.after(0, lambda u=url, err=e: messagebox.showerror("Download Error", f"Error contacting {u}: {err}"))
-                    self.root.after(0, lambda: self.download_status_label.config(text=""))
-                    success = False
-                    break
-
-                if r.status_code == 200:
-                    # prepare destination
-                    dest_dir = os.path.join(os.path.dirname(__file__), 'recognition_data')
-                    os.makedirs(dest_dir, exist_ok=True)
-                    dest_path = os.path.join(dest_dir, filename)
-                    total = r.headers.get('content-length')
-                    try:
-                        total = int(total) if total else None
-                    except Exception:
-                        total = None
-
-                    downloaded = 0
-                    try:
-                        with open(dest_path, 'wb') as fh:
-                            for chunk in r.iter_content(chunk_size=65536):
-                                if chunk:
-                                    fh.write(chunk)
-                                    downloaded += len(chunk)
-                                    if progress_bar is not None and total:
-                                        percent = int((downloaded / total) * 100)
-                                        try:
-                                            self.root.after(0, lambda p=percent: progress_bar.config(value=p))
-                                            if status_label is not None:
-                                                self.root.after(0, lambda d=downloaded, t=total: status_label.config(text=f"{d}/{t} bytes"))
-                                        except Exception:
-                                            pass
-                        success = True
-                    except Exception as e:
-                        self.root.after(0, lambda err=e: self.log_error('E704', str(err)))
-                        self.root.after(0, lambda err=e: messagebox.showerror("Save Error", str(err)))
-                        success = False
-                    break
-                elif r.status_code == 404:
-                    # try next endpoint
-                    continue
-                else:
-                    self.root.after(0, lambda err=r.status_code: self.log_error('E702', f'HTTP {err}'))
-                    self.root.after(0, lambda sc=r.status_code, u=url: messagebox.showerror("Download Failed", f"Server returned {sc} for {u}"))
-                    success = False
-                    break
-
-            if not success and tried:
-                # if none succeeded, inform user (unless already shown)
-                if not any((t for t in tried if t.endswith(filename) and os.path.exists(os.path.join(os.path.dirname(__file__), 'recognition_data', filename)))):
-                    self.root.after(0, lambda: self.log_error('E702', 'all endpoints failed: ' + ', '.join(tried)))
-                    self.root.after(0, lambda: messagebox.showerror("Download Failed", f"File not found on server. Tried:\n" + "\n".join(tried)))
-                    self.root.after(0, lambda: self.download_status_label.config(text=""))
-                    if prog_win:
-                        try:
-                            prog_win.destroy()
-                        except Exception:
-                            pass
-                    return
-
-            # Only proceed with success handling if download actually succeeded
-            if success and dest_path:
-                dest_dir = os.path.join(os.path.dirname(__file__), 'recognition_data')
-                # After saving, refresh local recognition DB list and UI
-                try:
-                    # If unified DB downloaded, load allowed game ids from it
-                    if filename == 'unified_card_database.db':
-                        try:
-                            self._load_allowed_game_ids_from_unified_db(dest_path)
-                        except Exception:
-                            pass
-                    # Rescan local recognition files and refresh downloads/dropdowns
-                    try:
-                        self._scan_local_recognition_files()
-                    except Exception:
-                        pass
-                    try:
-                        self.root.after(0, lambda: self._refresh_download_list())
-                    except Exception:
-                        pass
-                    try:
-                        self.root.after(0, lambda: self._populate_dropdowns())
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-
-                self.root.after(0, lambda path=dest_path: self.download_status_label.config(text=f"Saved: {path}"))
-                self.root.after(0, lambda path=dest_path: messagebox.showinfo("Download Complete", f"Saved to {path}"))
-                # finish progress UI
-                try:
-                    if progress_bar is not None:
-                        self.root.after(0, lambda: progress_bar.config(value=100))
-                    if status_label is not None and os.path.exists(dest_path):
-                        self.root.after(0, lambda path=dest_path: status_label.config(text=f"Saved {os.path.basename(path)}"))
-                    if prog_win:
-                        try:
-                            prog_win.destroy()
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-        except Exception as e:
-            self.root.after(0, lambda err=e: self.log_error('E701', str(err)))
-            self.root.after(0, lambda err=e: messagebox.showerror("Download Error", str(err)))
-            self.root.after(0, lambda: self.download_status_label.config(text=""))
-            if prog_win:
-                try:
-                    prog_win.destroy()
-                except Exception:
-                    pass
-    
     def _setup_tutorial_tab(self, parent):
         """Setup Tutorial / How-To-Use tab with scrollable content."""
         outer = tk.Frame(parent, bg='#1e1e1e')
@@ -1745,303 +1052,14 @@ class ScannerGUI:
         """Create section header"""
         tk.Label(parent, text=text, bg='#1e1e1e', fg='#4CAF50',
                 font=('Segoe UI', 10, 'bold')).pack(anchor=tk.W, padx=20, pady=(10, 5))
-    
-    def _init_scanner(self):
-        """Initialize scanner with collection settings"""
-        try:
-            backend = self.vector_backend.get()
-            use_grayscale_phash = backend == "PHASH_GRAY"
-            # Always point the scanner at the copy in recognition_data/ so it
-            # never accidentally opens or creates a blank DB in the cwd.
-            _recog_dir = os.path.join(os.path.dirname(__file__), 'recognition_data')
-            _db_path = os.path.join(_recog_dir, 'unified_card_database.db')
-            self.scanner = OptimizedCardScanner(
-                db_path=_db_path,
-                max_workers=8, 
-                cache_enabled=True,
-                use_grayscale_phash=use_grayscale_phash,
-                auto_vector_when_unfiltered=False,
-                enable_collection=self.collection_enabled,
-                default_condition=self.default_condition.get(),
-                default_language=self.default_language.get(),
-                default_foil=self.default_foil.get(),
-                prompt_for_details=not self.auto_save_mode.get()
-            )
-            self.log_status(f"Scanner initialized: {len(self.scanner.games)} games")
-            # Apply initial match settings from GUI
-            try:
-                self.scanner.scan_threshold = int(self.match_threshold_var.get())
-            except Exception:
-                pass
-            self.update_vector_backend()
-            self.log_status(f"Collection mode: {'Auto-save' if self.auto_save_mode.get() else 'Individual prompts'}")
-            self.log_status(f"Defaults: {self.default_condition.get()}, {self.default_language.get()}, {'Foil' if self.default_foil.get() else 'Normal'}")
-            self._populate_dropdowns()
-            # Refresh downloads now that scanner/games are loaded
-            try:
-                self._refresh_download_list()
-            except Exception:
-                pass
-            self.session_start = time.time()
-            self._update_stats()
-        except Exception as e:
-            self.log_error('E101', str(e))
-            messagebox.showerror("Scanner Error", f"Failed to initialize:\n{e}")
-    
-    def _populate_dropdowns(self):
-        """Populate dropdowns"""
-        if not self.scanner:
-            return
-        # Refresh local recognition files and only include games that have local recognition DBs
-        self._scan_local_recognition_files()
-        available_ids = set(getattr(self, 'available_game_ids', set()))
-        available_names = set(getattr(self, 'available_game_names', set()))
-        # only include games that are allowed by the unified DB (games.load = 1)
-        allowed = set(getattr(self, 'allowed_game_ids', set()))
-        # map display label -> scanner.games key for selection resolution
-        self._display_to_game_key = {}
-        game_labels = []
-        for game_key, info in self.scanner.games.items():
-            display = info.get('display_name') or game_key
-            gid = str(info.get('id') or self.hard_code_game_ids.get(display, ''))
-            display_token = (display or '').lower()
-            key_token = str(game_key).lower()
-            # Require that the game is allowed by the unified DB
-            if allowed:
-                if gid not in allowed:
-                    continue
-            # If we don't have an allowed list, fall back to including games
-            # (still require a local recognition DB to be present; checked below)
-            # Must also have a local recognition DB file present
-            if not (gid in available_ids or display_token in available_names or key_token in available_names):
-                continue
-            game_labels.append(display)
-            self._display_to_game_key[display] = game_key
 
-        games = ["All Games"] + sorted(game_labels)
-        self.game_combo['values'] = games
-        # debug: log first few games present in combobox
-        try:
-            self.log_status(f"Combo games sample: {games[:10]}")
-            self.log_status(f"Display->key map size: {len(self._display_to_game_key)}")
-        except Exception:
-            pass
-        # ensure current selection is valid
-        if self.game_var.get() not in games:
-            self.game_var.set("All Games")
-        # If a specific game is already selected, load its sets/rarities/foils
-        try:
-            cur = self.game_var.get()
-            if cur and cur != "All Games":
-                key = getattr(self, '_display_to_game_key', {}).get(cur)
-                if key:
-                    self._load_game_data(key)
-        except Exception:
-            pass
-        self.set_combo['values'] = ["All Sets"]
-        self.rarity_combo['values'] = ["All Rarities"]
-        self.foil_combo['values'] = ["All Foil Types"]
-        self.log_status(f"Loaded {len(games)-1} games")
-    
-    def on_game_change(self, event=None):
-        """Handle game selection"""
-        selected = self.game_var.get()
-        self._last_game_var = selected  # keep the thread-safe mirror current immediately
-        self.log_status(f"Dropdown changed -> selected: {selected}")
-        # refresh local file list in case something changed
-        self._scan_local_recognition_files()
-        if selected == "All Games":
-            # Build allowed list from unified DB and local files
-            allowed_ids = set(getattr(self, 'allowed_game_ids', set()))
-            local_ids = set(getattr(self, 'available_game_ids', set()))
-            allowed = []
-            if allowed_ids:
-                for key, info in self.scanner.games.items():
-                    gid = str(info.get('id') or self.hard_code_game_ids.get(info.get('display_name') or key, ''))
-                    display_token = (info.get('display_name') or key).lower()
-                    if gid in allowed_ids and (gid in local_ids or display_token in set(getattr(self, 'available_game_names', set()))):
-                        allowed.append(key)
-            # set active games
-            try:
-                self.scanner.set_active_games(allowed)
-            except Exception:
-                self.scanner.active_games = allowed
-            self.active_game_key = None  # <-- thread-safe mirror for _perform_scan
-            self.log_status(f"Game filter: All (restricted to {len(allowed)} local games)")
-        else:
-            # resolve display label to internal game key
-            game_key = getattr(self, '_display_to_game_key', {}).get(selected)
-            self.log_status(f"Resolved display->key mapping: {selected} -> {game_key}")
-            if game_key:
-                try:
-                    self.scanner.set_active_games([game_key])
-                except Exception:
-                    self.scanner.active_games = [game_key]
-                self.active_game_key = game_key  # <-- thread-safe mirror for _perform_scan
-                self.log_status(f"Game filter: {selected}")
-                self._load_game_data(game_key)
-                return
-            # fallback: try to match by display_name or key name
-            for k, info in self.scanner.games.items():
-                display = info.get('display_name') or k
-                if display == selected or k == selected:
-                    try:
-                        self.scanner.set_active_games([k])
-                    except Exception:
-                        self.scanner.active_games = [k]
-                    self.active_game_key = game_key  # <-- thread-safe mirror for _perform_scan
-                    self.log_status(f"Game filter: {selected}")
-                    self._load_game_data(k)
-                    return
-    
-    def _load_game_data(self, game_name):
-        """Load sets/rarities/foils for game"""
-        try:
-            # Resolve game_name (may be display label or internal key)
-            game_key = None
-            if game_name in self.scanner.games:
-                game_key = game_name
-            else:
-                # try mapped display -> key
-                game_key = getattr(self, '_display_to_game_key', {}).get(game_name)
-                if not game_key:
-                    for k, info in self.scanner.games.items():
-                        if (info.get('display_name') or k) == game_name:
-                            game_key = k
-                            break
-            if not self.scanner:
-                self.log_error('E106', 'game_data load: scanner is None')
-                self.log_status(f"Game '{game_name}' not found in database", error=True)
-                return
-
-            # Resolve numeric game id
-            gid = str(self.scanner.games[game_key]['id'])
-            # First try to load sets from unified DB if available
-            unified_path = getattr(self, 'unified_db_path', None)
-            sets = []
-            if unified_path and os.path.exists(unified_path):
-                try:
-                    uconn = sqlite3.connect(unified_path)
-                    ucur = uconn.cursor()
-                    ucur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sets'")
-                    if ucur.fetchone():
-                        sets = ucur.execute("SELECT DISTINCT code, name FROM sets WHERE game = ? ORDER BY name", (gid,)).fetchall()
-                    uconn.close()
-                except Exception:
-                    sets = []
-            # fallback: load set codes from per-game cards table (cards_{id}.set_code)
-            if not sets:
-                try:
-                    cursor = self.scanner.get_connection()
-                    table = self.scanner.games[game_key]['table']
-                    try:
-                        rows = cursor.execute(f"SELECT DISTINCT set_code FROM {table} WHERE set_code IS NOT NULL ORDER BY set_code").fetchall()
-                        sets = [(r[0], r[0]) for r in rows]
-                    except Exception:
-                        sets = []
-                except Exception:
-                    sets = []
-
-            self.set_combo['values'] = ["All Sets"] + [f"{c} - {n}" if c and n and c != n else (c or n) for c, n in sets]
-            self.set_var.set("All Sets")
-
-            # Rarities: prefer unified DB 'cards' table if available, otherwise use per-game table
-            rarities = []
-            if unified_path and os.path.exists(unified_path):
-                try:
-                    uconn = sqlite3.connect(unified_path)
-                    ucur = uconn.cursor()
-                    ucur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cards'")
-                    if ucur.fetchone():
-                        ucur.execute("PRAGMA table_info(cards)")
-                        cols = [r[1] for r in ucur.fetchall()]
-                        if 'rarity' in cols:
-                            rarities = ucur.execute("SELECT DISTINCT rarity FROM cards WHERE game = ? AND rarity IS NOT NULL ORDER BY rarity", (gid,)).fetchall()
-                    uconn.close()
-                except Exception:
-                    rarities = []
-
-            if not rarities:
-                try:
-                    cursor = self.scanner.get_connection()
-                    table = self.scanner.games[game_key]['table']
-                    rarities = cursor.execute(f"SELECT DISTINCT rarity FROM {table} WHERE rarity IS NOT NULL ORDER BY rarity").fetchall()
-                except Exception:
-                    rarities = []
-
-            self.rarity_combo['values'] = ["All Rarities"] + [r[0] for r in rarities]
-            self.rarity_var.set("All Rarities")
-
-            # Foil: hardcode simple options
-            self.foil_combo['values'] = ["All Foil Types", "Foil", "Normal"]
-            self.foil_var.set("All Foil Types")
-        except Exception as e:
-            self.log_status(f"Error loading game data: {e}", error=True)
-            self.log_error('E105', str(e))
-
-    def _poll_game_var(self):
-        try:
-            cur = self.game_var.get()
-            if getattr(self, '_last_game_var', None) != cur:
-                self._last_game_var = cur
-                try:
-                    self.log_status(f"[poll] detected game change -> {cur}")
-                except Exception:
-                    pass
-                try:
-                    self.on_game_change()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        try:
-            self.root.after(500, self._poll_game_var)
-        except Exception:
-            pass
-    
     def toggle_auto_scan(self):
         """Toggle auto-scan mode"""
         self.auto_scan = self.auto_scan_var.get()
         mode_text = "Auto-Scan Mode: ON" if self.auto_scan else "Manual Mode: ON"
         self.scan_mode_label.config(text=mode_text, fg='#4CAF50' if self.auto_scan else '#2196F3')
         self.log_status(f"Scan mode: {mode_text}")
-    
-    def update_vector_backend(self):
-        """Update match backend (pHash only)"""
-        backend = self.vector_backend.get()
-
-        if backend == "PHASH_RGB":
-            self.backend_status.config(text="✅ pHash (RGB channels)", fg='#00ff00')
-            self.log_status("[Match] Using pHash (RGB channels)")
-            if self.scanner:
-                self.scanner.use_resnet50 = False
-                self.scanner.use_grayscale_phash = False
-                self.scanner.use_vector = False
-                self.scanner.auto_vector_when_unfiltered = False
-                self.scanner.vector_searcher = None
-
-        elif backend == "PHASH_GRAY":
-            self.backend_status.config(text="✅ pHash (Grayscale)", fg='#00ff00')
-            self.log_status("[Match] Using pHash (Grayscale)")
-            if self.scanner:
-                self.scanner.use_grayscale_phash = True
-                self.scanner.use_vector = False
-                self.scanner.auto_vector_when_unfiltered = False
-                self.scanner.vector_searcher = None
-        else:
-            # Fallback to RGB pHash if an unknown backend value is present
-            try:
-                self.vector_backend.set("PHASH_RGB")
-            except Exception:
-                pass
-            self.backend_status.config(text="✅ pHash (RGB channels)", fg='#00ff00')
-            if self.scanner:
-                self.scanner.use_resnet50 = False
-                self.scanner.use_grayscale_phash = False
-                self.scanner.use_vector = False
-                self.scanner.auto_vector_when_unfiltered = False
-                self.scanner.vector_searcher = None
-    
+   
     def connect_arduino(self):
         """Connect to Arduino"""
         if not self.scanner:
@@ -2085,9 +1103,9 @@ class ScannerGUI:
         def _do_connect():
             ok = False
             try:
-                if getattr(self, 'arduino_plugin', None):
+                if self.arduino_backend is not None:
                     try:
-                        ok = bool(self.arduino_plugin.connect(port, baud))
+                        ok = bool(self.arduino_backend.connect(port, baud))
                     except Exception:
                         ok = False
 
@@ -2205,9 +1223,6 @@ class ScannerGUI:
         
         for button in self.movement_buttons:
             button.configure(state=state)
-        
-        self.upload_params_btn.configure(state=state)
-        self.fetch_params_btn.configure(state=state)
     
     def toggle_motor(self, name):
         """Toggle motor/relay"""
@@ -2246,7 +1261,7 @@ class ScannerGUI:
             messagebox.showwarning("Machine Started", "Stop the machine first to use manual controls")
             return
         
-        if (getattr(self, 'arduino_plugin', None) and self.arduino_plugin.is_connected()) or (self.scanner and getattr(self.scanner, 'ser', None)):
+        if (self.arduino_backend is not None and self.arduino_backend.is_connected()) or (self.scanner and getattr(self.scanner, 'ser', None)):
             response = self._send_arduino(cmd)
             self.log_status(f"→ {cmd}")
             if response:
@@ -2277,17 +1292,11 @@ class ScannerGUI:
             self.log_error("E509", context or "params sent while not at home")
 
     def _send_arduino(self, cmd):
-        """Route command to Arduino plugin if available, else fallback to scanner serial."""
+        """Route command to Arduino backend"""
         try:
-            if getattr(self, 'arduino_plugin', None) and self.arduino_plugin.is_connected():
+            if self.arduino_backend.is_connected():
                 try:
-                    return self.arduino_plugin.send(cmd)
-                except Exception:
-                    return None
-
-            if self.scanner and getattr(self.scanner, 'ser', None):
-                try:
-                    return self.scanner.send_to_arduino(cmd)
+                    return self.arduino_backend.send(cmd)
                 except Exception:
                     return None
         except Exception:
@@ -2299,7 +1308,7 @@ class ScannerGUI:
         if self.monitor_var.get():
             if not (self.scanner and getattr(self.scanner, 'ser', None)):
                 # Allow plugin-based Arduino connections
-                if not (getattr(self, 'arduino_plugin', None) and self.arduino_plugin.is_connected()):
+                if not (self.arduino_backend is not None and self.arduino_backend.is_connected()):
                     self.log_status("Connect Arduino first", error=True)
                     self.monitor_var.set(False)
                     return
@@ -2310,116 +1319,8 @@ class ScannerGUI:
         else:
             self.arduino_monitoring = False
             self.log_status("Arduino monitoring stopped")
-    
-    def upload_params(self):
-        """Upload all parameters to Arduino"""
-        if not self.scanner or not self.scanner.ser:
-            self.log_status("Arduino not connected", error=True)
-            self.log_error('E402', 'upload_params')
-            return
-        
-        if self.machine_started:
-            self.log_status("⚠ Cannot upload params while machine is started", error=True)
-            self.log_error('E508', 'upload_params')
-            messagebox.showwarning("Machine Started", 
-                "Machine must be STOPPED to upload parameters.\n\nClick 'Stop Machine' first.")
-            return
-        
-        param_mapping = {
-            "speed": "speed",
-            "zspeed": "zspeed", 
-            "zespeed": "zespeed",
-            "xcal": "xcal",
-            "ycal": "ycal",
-            "zcal": "zcal",
-            "pickup_thresh": "pickup_thresh",
-            "release_thresh": "release_thresh",
-            "hcc": "hcc",
-            "ycc": "ycc",
-            "xcc": "xcc"
-        }
-        
-        success_count = 0
-        for gui_key, arduino_key in param_mapping.items():
-            try:
-                value = self.param_vars[gui_key].get()
-                response = self._send_arduino(f"SetParam,{arduino_key},{value}")
-                
-                if response and "OK" in response:
-                    success_count += 1
-                elif response and "MachineStarted" in response:
-                    self.log_status("⚠ Machine is started - stop first", error=True)
-                    self.log_error('E508', f'upload_params:{gui_key}')
-                    messagebox.showwarning("Machine Started",
-                        "Machine must be STOPPED to upload parameters.\n\nClick 'Stop Machine' first.")
-                    return
-                elif response and "NotAtHome" in response:
-                    self.log_status("⚠ Arduino not at home position - params rejected", error=True)
-                    self.log_error('E509', f'upload_params:{gui_key}')
-                    messagebox.showwarning("Not At Home",
-                        "Arduino must be at home position to accept parameter changes.\n\nClick 'Home Machine' first.")
-                    return
-                else:
-                    self.log_status(f"✗ Failed to set {gui_key}", error=True)
-                    self.log_error('E406', f'SetParam:{gui_key}')
-                
-                time.sleep(0.05)  # Small delay between commands
-            except Exception as e:
-                self.log_status(f"✗ Error setting {gui_key}: {e}", error=True)
-                self.log_error('E405', f'SetParam:{gui_key}:{e}')
-        
-        if success_count == len(param_mapping):
-            self.log_status(f"✓ Uploaded {success_count} parameters to Arduino")
-            messagebox.showinfo("Success", f"Uploaded {success_count} parameters to Arduino")
-        else:
-            self.log_status(f"⚠ Uploaded {success_count}/{len(param_mapping)} parameters", error=True)
-            self.log_error('E407', f'{success_count}/{len(param_mapping)} params uploaded')
-    
-    def fetch_params(self):
-        """Fetch current parameters from Arduino"""
-        if not self.scanner or not self.scanner.ser:
-            self.log_status("Arduino not connected", error=True)
-            self.log_error('E402', 'fetch_params')
-            return
-        
-        try:
-            response = self._send_arduino("QueryParams")
-            
-            if response and "Params" in response:
-                # Parse response: <Params,speed=700,zspeed=75,...>
-                parts = response.replace("<", "").replace(">", "").split(",")
-                
-                param_mapping = {
-                    "speed": "speed",
-                    "zspeed": "zspeed",
-                    "zespeed": "zespeed",
-                    "xcal": "xcal",
-                    "ycal": "ycal",
-                    "zcal": "zcal",
-                    "pickup_thresh": "pickup_thresh",
-                    "release_thresh": "release_thresh",
-                    "hcc": "hcc",
-                    "ycc": "ycc",
-                    "xcc": "xcc"
-                }
-                
-                fetched = 0
-                for part in parts[1:]:  # Skip "Params"
-                    if "=" in part:
-                        key, value = part.split("=")
-                        if key in param_mapping:
-                            gui_key = param_mapping[key]
-                            self.param_vars[gui_key].set(value)
-                            fetched += 1
-                
-                self.log_status(f"✓ Fetched {fetched} parameters from Arduino")
-                messagebox.showinfo("Success", f"Fetched {fetched} parameters from Arduino")
-            else:
-                self.log_status("✗ Failed to fetch parameters", error=True)
-                self.log_error('E406', 'QueryParams no valid response')
-        except Exception as e:
-            self.log_status(f"✗ Fetch error: {e}", error=True)
-            self.log_error('E405', str(e))
+
+
     def _arduino_monitor_loop(self):
         """Monitor Arduino sensors"""
         while self.arduino_monitoring:
@@ -2467,62 +1368,12 @@ class ScannerGUI:
             time.sleep(0.5)
     
     # Old CSV export methods removed - now using collection manager
-    
     def _add_to_history(self, card_info, bin_result, sorting_mode):
         """Add scan to history and save to collection"""
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # Do all of this if the game isn't Magic
-        is_magic = getattr(self, 'active_game_key', None) == self.MAGIC_GAME_KEY
+        # Do it my way: Use the Workbook and 
 
-        if is_magic:
-            # Do it my way: Use the Workbook and 
-            pass
-        else:
-            name = card_info.get('name', 'Unknown')
-            game = card_info.get('game', 'Unknown')
-            set_code = card_info.get('set', 'N/A')
-
-            
-            # Save to collection using current default settings
-            saved_entry = None
-            if self.scanner and self.scanner.collection_manager:
-                try:
-                    saved_entry = self.scanner.save_to_collection(
-                        card_info,
-                        quantity=1,
-                        condition=self.default_condition.get(),
-                        language=self.default_language.get(),
-                        is_foil=self.default_foil.get()
-                    )
-                except Exception as e:
-                    self.log_error('E603', str(e))
-            
-            # Extract data from saved entry or use defaults
-            if saved_entry:
-                condition = saved_entry.get('condition', 'N/A')
-                language = saved_entry.get('language', 'N/A')
-                is_foil = saved_entry.get('is_foil', False)
-                sku = saved_entry.get('sku', 'N/A')
-            else:
-                condition = self.default_condition.get()
-                language = self.default_language.get()
-                is_foil = self.default_foil.get()
-                sku = 'N/A'
-            
-            # Add to table (enhanced with more columns)
-            self.scan_table.insert('', 0, values=(
-                timestamp.split()[1],  # Time only
-                name[:25],             # Card name (truncated)
-                game[:12],             # Game
-                set_code[:8],          # Set
-                condition[:12],        # Condition
-                language,              # Language
-                'Yes' if is_foil else 'No',  # Foil
-                sku                    # SKU
-            ))
-            
-            self._update_stats()
     
     def export_collection(self):
         """Export collection using scanner's collection manager"""
@@ -2654,64 +1505,22 @@ class ScannerGUI:
         if self.running:
             return
 
-        # A previous stop_camera() (or _video_loop's own exit cleanup) nulls
-        # camera_plugin after closing it, to avoid a double-close race. Re-fetch
-        # the same instance from the manager before trying to open it again.
-        if not getattr(self, 'camera_plugin', None) and getattr(self, 'plugin_manager', None):
-            try:
-                self.camera_plugin = self.plugin_manager.get_plugin('camera')
-            except Exception as e:
-                self.log_status(f"Camera plugin re-acquire failed: {e}", error=True)
-
         # If a camera plugin is available, prefer it
-        if getattr(self, 'camera_plugin', None):
-            try:
-                ok = bool(self.camera_plugin.open(0))
+        try:
+            ok = self.camera_backend.open(0)
 
-                # Make the camera focus on a specific distance away to ensure 
-                #  consistent sharpness across run
-                self.camera_plugin.set_autofocus(False)
-                self.camera_plugin.set_focus(255)
-            except Exception as e:
-                ok = False
-                self.log_status(f"Camera plugin open failed: {e}", error=True)
+            # TODO:Make the camera focus on a specific distance away to ensure 
+            #  consistent sharpness across run. Make this a variable that can 
+            #  be changed in __init__
+            self.camera_backend.set_autofocus(False)
+            self.camera_backend.set_focus(255)
+        except Exception as e:
+            ok = False
+            self.log_status(f"Camera backend open failed: {e}", error=True)
 
-            if not ok:
-                self.log_status("✗ Camera plugin failed to open, falling back to OpenCV", error=True)
-                self.camera_plugin = None
-        """
-        if not getattr(self, 'camera_plugin', None):
-            self.camera = cv2.VideoCapture(0)
-            if not self.camera.isOpened():
-                self.log_error('E201', f'Camera index {self.camera_index_var.get() if hasattr(self, "camera_index_var") else 0}')
-                messagebox.showerror("Error", "Cannot open camera")
-                return
-            # Try to reduce internal camera buffering to lower latency (may be ignored on some platforms)
-            try:
-                self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            except Exception:
-                pass
-            try:
-                # Request a reasonable FPS if supported
-                self.camera.set(cv2.CAP_PROP_FPS, 30)
-
-            except Exception:
-                pass
-            # Try to stabilize camera exposure/whitebalance where supported (only on Linux)
-            try:
-                import platform
-                if platform.system().lower() == 'linux':
-                    # Disable auto exposure where supported
-                    self.camera.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
-                    # Set a reasonable exposure value (may be camera-dependent)
-                    self.camera.set(cv2.CAP_PROP_EXPOSURE, -6)
-                    # Disable auto white balance
-                    self.camera.set(cv2.CAP_PROP_AUTO_WB, 0)
-                    # Optional: set gain lower
-                    self.camera.set(cv2.CAP_PROP_GAIN, 0)
-            except Exception:
-                pass
-        """
+        if not ok:
+            self.log_status("✗ Camera backend failed to open, falling back to OpenCV", error=True)
+            self.camera_backend = None
 
         self.running = True
         self.last_card_seen_time = time.time()
@@ -2724,31 +1533,17 @@ class ScannerGUI:
     def stop_camera(self):
         """Stop camera"""
         self.running = False
-        try:
-            self._last_display_frame = None
-        except Exception:
-            pass
+
         # Release the camera immediately so any blocking camera.read() in the
         # background thread returns (False, None) right away — on Windows,
         # release() unblocks a pending read(). Null out self.camera first so the
         # background thread's cleanup won't double-release.
-        if getattr(self, 'camera_plugin', None):
-            plugin = self.camera_plugin
-            self.camera_plugin = None
-            try:
-                plugin.close()
-            except Exception:
-                pass
-        """
-        else:
-            cam = getattr(self, 'camera', None)
-            self.camera = None
-            if cam is not None:
-                try:
-                    cam.release()
-                except Exception:
-                    pass
-        """
+        try:
+            self._last_display_frame = None
+            self.camera_backend.close()
+        except Exception:
+            pass
+    
         self.start_btn.configure(state=tk.NORMAL)
         self.stop_btn.configure(state=tk.DISABLED)
         self.log_status("⏸ Camera stopped")
@@ -2758,62 +1553,46 @@ class ScannerGUI:
         frame_burst = []  # (frame, detection) pairs, filled only during a Magic capture
 
         while self.running:
-            if getattr(self, 'camera_plugin', None):
-                try:
-                    ret, frame = self.camera_plugin.read()
-                except Exception:
-                    ret = False
-                    frame = None
+            try:
+                ret, frame = self.camera_backend.read()
+            except Exception:
+                ret = False
+                frame = None
 
             if frame is None:
                 time.sleep(0.03)
                 continue
 
-            self.current_frame = frame.copy()
-            display_frame = frame.copy()
+            self.current_frame = frame.copy() # Store the current frame for other uses (e.g., snapshot, debug)
+            display_frame = frame.copy()  # This is what is drawn on the GUI
 
-            detection = self.CVscanner.detect_frame(frame)
+            detection = self.recognition_backend.detect(frame)
 
             if detection is not None:
+                # Update the last time a card was seen and draw the contour and label on the display frame
                 self.last_card_seen_time = time.time()
                 contour = self._detection_to_contour(detection, frame.shape)
                 cv2.drawContours(display_frame, [contour], -1, (0, 255, 0), 3)
                 cv2.putText(display_frame, "CARD DETECTED", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
 
-                is_magic = getattr(self, 'active_game_key', None) == self.MAGIC_GAME_KEY
                 ready_to_trigger = (
                     self.auto_scan
                     and (time.time() - self.last_scan_time) > self.scan_cooldown
                     and not getattr(self, '_scan_in_progress', False)
                 )
 
-                if is_magic:
-                    # Start filling once conditions are met, or keep filling if already started.
-                    if ready_to_trigger or frame_burst:
-                        if not frame_burst:
-                            self._scan_in_progress = True  # claim the slot on the first frame
-                        frame_burst.append((frame.copy(), detection))
-                        self.detection_info = {
-                            'status': 'scanning',
-                            'message': f'Scanning... {len(frame_burst)}/{self.CVscanner.num_frames}'
-                        }
-                        if len(frame_burst) >= self.CVscanner.num_frames:
-                            burst, frame_burst = frame_burst, []
-                            try:
-                                self.root.after(10, lambda b=burst: threading.Thread(
-                                    target=self._run_scan_thread, args=(b,), daemon=True).start())
-                            except Exception:
-                                try:
-                                    threading.Thread(target=self._run_scan_thread, args=(burst,), daemon=True).start()
-                                except Exception:
-                                    self._scan_in_progress = False
-                else:
-                    # Non-Magic games: unchanged, single frame is enough.
-                    if ready_to_trigger:
-                        self.detection_info = {'status': 'scanning', 'message': 'Scanning...'}
-                        self._scan_in_progress = True
-                        burst = [(frame.copy(), detection)]
+                # Start filling once conditions are met, or keep filling if already started.
+                if ready_to_trigger or frame_burst:
+                    if not frame_burst:
+                        self._scan_in_progress = True  # claim the slot on the first frame
+                    frame_burst.append((frame.copy(), detection))
+                    self.detection_info = {
+                        'status': 'scanning',
+                        'message': f'Scanning... {len(frame_burst)}/{self.recognition_backend.num_frames}'
+                    }
+                    if len(frame_burst) >= self.recognition_backend.num_frames:
+                        burst, frame_burst = frame_burst, []
                         try:
                             self.root.after(10, lambda b=burst: threading.Thread(
                                 target=self._run_scan_thread, args=(b,), daemon=True).start())
@@ -2822,15 +1601,17 @@ class ScannerGUI:
                                 threading.Thread(target=self._run_scan_thread, args=(burst,), daemon=True).start()
                             except Exception:
                                 self._scan_in_progress = False
+
             else:
-                cv2.putText(display_frame, "NO CARD", (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                cv2.putText(display_frame, "NO CARD", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                
                 # Card left frame mid-burst — discard rather than mix frames from two placements.
                 if frame_burst:
                     frame_burst = []
                     self._scan_in_progress = False
                     self.detection_info = None
 
+                # Quit out of session if no card has been seen for the idle timeout duration
                 if self.running and (time.time() - self.last_card_seen_time) > self.idle_timeout_seconds:
                     self.running = False
                     reason = f"idle {self.idle_timeout_seconds // 60} min"
@@ -2854,13 +1635,13 @@ class ScannerGUI:
                         display_frame = blended.astype('uint8')
                     except Exception:
                         pass
-                try:
-                    self._last_display_frame = display_frame.copy()
-                except Exception:
-                    self._last_display_frame = None
+                
+                self._last_display_frame = display_frame.copy()
+                
             except Exception:
                 pass
 
+            # Update the displayed canvas with the current frame
             try:
                 self.root.after(0, lambda f=display_frame: self._update_canvas(f))
             except Exception:
@@ -2868,24 +1649,11 @@ class ScannerGUI:
 
             time.sleep(0.03)
 
-        # Loop exited — release any remaining resources (unchanged)
-        if getattr(self, 'camera_plugin', None):
-            plugin = self.camera_plugin
-            self.camera_plugin = None
-            try:
-                plugin.close()
-            except Exception:
-                pass
-        """
-        else:
-            cam = getattr(self, 'camera', None)
-            self.camera = None
-            if cam is not None:
-                try:
-                    cam.release()
-                except Exception:
-                    pass
-        """
+        # self.running = False — release any remaining resources (unchanged)
+        try:
+            self.camera_backend.close()
+        except Exception:
+            pass
         try:
             self.root.after(0, lambda: [
                 self.start_btn.configure(state=tk.NORMAL),
@@ -2895,8 +1663,9 @@ class ScannerGUI:
             pass
 
     def _detection_to_contour(self, detection, frame_shape):
-        """Cornelius returns normalized (0-1) corner coordinates — scale into
+        """CollectorVision detection returns normalized (0-1) corner coordinates — scale into
         this frame's pixel space before treating them as a cv2 contour."""
+
         corners = np.asarray(detection.corners, dtype=np.float32)
         h, w = frame_shape[:2]
         corners = corners * np.array([w, h], dtype=np.float32)
@@ -2905,20 +1674,16 @@ class ScannerGUI:
     
     def _run_scan_thread(self, frame_burst):
         try:
+            self._perform_scan(frame_burst)
+        except Exception as e:
             try:
-                self._perform_scan(frame_burst)
-            except Exception as e:
-                try:
-                    self.root.after(0, lambda: self.log_status(f"Scan thread error: {e}", error=True))
-                    self.root.after(0, lambda err=e: self.log_error('E304', str(err)))
-                except Exception:
-                    pass
+                self.root.after(0, lambda: self.log_status(f"Scan thread error: {e}", error=True))
+                self.root.after(0, lambda err=e: self.log_error('E304', str(err)))
+            except Exception:
+                pass
         finally:
             try:
                 self._scan_in_progress = False
-            except Exception:
-                pass
-            try:
                 self.last_scan_time = time.time()
             except Exception:
                 pass
@@ -2926,12 +1691,12 @@ class ScannerGUI:
     def _perform_scan(self, frame_burst):
         """frame_burst: list of (frame, detection) tuples."""
         try:
-            # Use the sharpest frame for the saved scan image / pHash fallback.
+            # Use the sharpest frame for the saved scan image.
             best_frame, best_detection = max(frame_burst, key=lambda fd: getattr(fd[1], 'sharpness', 0))
 
             scan_image_path = None
             try:
-                warped = self.CVscanner.get_array_of_frame(best_frame, best_detection)
+                warped = self.recognition_backend.get_array_of_frame(best_frame, best_detection)
                 if warped is not None:
                     scans_dir = os.path.join('Collection', 'ScanImages')
                     os.makedirs(scans_dir, exist_ok=True)
@@ -2942,24 +1707,11 @@ class ScannerGUI:
                 scan_image_path = None
 
             card_info = None
-            is_magic = getattr(self, 'active_game_key', None) == self.MAGIC_GAME_KEY
-            print(is_magic)
-            print(getattr(self, 'recognition_plugin', None))
-
-            if is_magic and getattr(self, 'recognition_plugin', None):
-                try:
-                    card_info = self.recognition_plugin.recognize(frame_burst)
-                except Exception as e:
-                    self.log_status(f"Recognition plugin error: {e}", error=True)
-                    self.log_error('E305', str(e))
-
-            if not card_info:
-                contour = self._detection_to_contour(best_detection, best_frame.shape)
-                card_info = self.scanner._process_card_from_contour(best_frame, contour)
-            
-                self.detection_info = {'status': 'error', 'message': 'Not recognized', 'bin': 'RejectCard'}
-                self.log_error('E301')
-                return
+            try:
+                card_info = self.recognition_backend.recognize(frame_burst)
+            except Exception as e:
+                self.log_status(f"Recognition backend error: {e}", error=True)
+                self.log_error('E305', str(e))
 
             # Attach scan image path + backend to card_info for persistence
             try:
@@ -2980,41 +1732,32 @@ class ScannerGUI:
                             pass
 
                     card_info['scan_image_path'] = scan_image_path
-                    # Store which backend is active
-                    try:
-                        backend = self.vector_backend.get() if hasattr(self, 'vector_backend') else None
-                    except Exception:
-                        backend = None
-                    if backend == 'PHASH_RGB':
-                        card_info['scan_backend'] = 'pHash (RGB)'
-                    elif backend == 'PHASH_GRAY':
-                        card_info['scan_backend'] = 'pHash (Grayscale)'
+            
             except Exception:
                 pass
-            
+
+            # This is only for price sorting, not for other types of sorting
             sorting_mode = self.sorting_var.get()
             try:
                 threshold = float(self.threshold_var.get())
             except:
                 threshold = 1000000
-            
+
+            # TODO: Change this to use mtg_bin_sorting.py instead.
             bin_result = self.scanner.get_bin_number(card_info, sorting_mode, threshold)
             
             self.detection_info = {'status': 'success', 'card': card_info, 'bin': bin_result, 'sorting_mode': sorting_mode}
             
             name = card_info.get('name', 'Unknown')
-            if is_magic:
-                game = "Magic the Gathering"
-            else:
-                game = card_info.get('game', 'Unknown')
+            game = card_info.get('game', 'Unknown')
             confidence = card_info.get('confidence', 0)
             
             self.log_status(f"✓ {name} ({game}) {confidence:.1f}% → {bin_result}")
             
-            # Add to history
+            # TODO: Add to history
             self._add_to_history(card_info, bin_result, sorting_mode)
             
-            if getattr(self.scanner, 'ser', None) or (getattr(self, 'arduino_plugin', None) and self.arduino_plugin.is_connected()):
+            if self.arduino_backend.is_connected():
                 response = self._send_arduino(bin_result)
                 if response:
                     self._handle_arduino_response(response, bin_result)
@@ -3023,7 +1766,7 @@ class ScannerGUI:
             self.log_error('E304', str(e))
     
     def _draw_detection_info(self, frame, info):
-        """Draw info on frame"""
+        """Draw sorting info on frame"""
         # Defensive: `info` may be None or may not contain all expected keys.
         if not info:
             return
@@ -3169,7 +1912,7 @@ class ScannerGUI:
             pass
     
     def _finalize_session_to_master(self):
-        """Merge this session's scans into the master collection. Idempotent —
+        """TODO: Merge this session's scans into the master collection. Idempotent —
         safe to call from both idle-timeout and on_close()."""
         if self._session_finalized:
             return
@@ -3188,7 +1931,7 @@ class ScannerGUI:
         # cycle fully completes and returns to a resting position, and _perform_scan() blocks
         # on that response before returning — so nothing can be "mid-motion" once the idle
         # timer (driven off last card *detection*, not last scan) has had time to fire.
-        if self.machine_started and (getattr(self, 'arduino_plugin', None) or (self.scanner and getattr(self.scanner, 'ser', None))):
+        if self.machine_started:
             response = self._send_arduino("StopMachine")
             if response and "OK" in response:
                 self.machine_started = False
@@ -3203,7 +1946,7 @@ class ScannerGUI:
 
         # Reuse stop_camera() instead of duplicating its cleanup — this is what
         # makes idle timeout behave exactly like the Stop button, including the
-        # camera_plugin release, button re-enable, and _last_display_frame reset.
+        # camera_backend release, button re-enable, and _last_display_frame reset.
         self.stop_camera()
 
     def on_close(self):
@@ -3211,18 +1954,17 @@ class ScannerGUI:
         self.arduino_monitoring = False
         if self.camera:
             self.camera.release()
-        if getattr(self, 'arduino_plugin', None):
-            try:
-                self.arduino_plugin.close()
-            except Exception:
-                pass
-        if getattr(self, 'recognition_plugin', None):
-            try:
-                self.recognition_plugin.finalize_session_to_master() # TODO: Change this
-            except Exception as e:
-                print(e)
-        if self.scanner:
-            self.scanner.close()
+        
+        try:
+            self.arduino_backend.close()
+        except Exception:
+            pass
+        
+        try:
+            self.recognition_backend.finalize_session_to_master() # TODO: Change this
+        except Exception as e:
+            print(e)
+
         self.root.destroy()
 
 

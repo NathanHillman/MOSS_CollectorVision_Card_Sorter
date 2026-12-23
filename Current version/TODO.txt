@@ -9,4 +9,26 @@ Have a potential workflow accepts duplicates up to a certain #, then starts reje
 
 Rely primarily on the Open TCG API, but when that is not working, divert to TCGCSV. 
     - This should be seen/recognized in the updating of price details. Adjust some sort of 
-        environment variable to adjust the 
+        environment variable to adjust the API drawn from.
+
+
+
+Recognition stub:
+    - CollectorVision if any of the modules listed as supported.
+    - pHash if CollectorVision doesn't work or if another game.
+
+    - To this end, create a way to test if the specified way is working right now.
+    - Also whenever the game is changed, check to see if it is CollectorVision supported or not.
+
+Price stub:
+    - Open TCG API
+    - TCGCSV
+
+Inside card_collection_manager:
+    - Use a passed in card_dict (scryfall format) as input
+    - Proceed with Open TCG API for pricing data, or TCGCSV. 
+        . Determine on startup which to use.
+    - Have a threadsafe queue of cards to add. This will enable the downloading of correct prices during a scan.
+
+There has to be a way to make the repricing of all collections reasonably fast. Maybe pointers to the actual
+    price data?

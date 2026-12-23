@@ -6,6 +6,7 @@ from collections import defaultdict
 import collector_vision as cvg
 import numpy as np
 
+# TODO: Add each of these exceptions to the GUI error log
 class CollectorVisionException(Exception):
     """Base exception for all CollectorVision errors."""
     pass

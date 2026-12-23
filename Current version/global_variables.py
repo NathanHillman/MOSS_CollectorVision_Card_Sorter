@@ -52,3 +52,8 @@ HARD_CODE_GAME_IDS = {
                     "Riftbound: League of Legends Trading Card Game": "80",
                     "Waifu": "81",
 }
+
+CAMERA_INDEX = 0
+NUM_FRAMES_TO_CAPTURE = 7
+MIN_SHARPNESS = 0.00
+MIN_MATCH_THRESHOLD = 0.78

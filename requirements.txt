@@ -10,6 +10,7 @@ collectorvision[hf] @ git+https://github.com/HanClinto/CollectorVision.git@5b562
 onnxruntime>=1.32.0
 requests>=2.31.0
 Pillow>=10.1.0
+tkinter>=0.1.0
 # ?cryptography>=41.0.8
 # ?python-dateutil==2.8.2
 # ?pytz==2023.3
