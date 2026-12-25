@@ -32,6 +32,14 @@ class DetectionAndRecognitionBackendBase:
         """Attempt to detect a card in a single frame. Return detection object or None to fallback."""
         raise NotImplementedError()
 
+    def detection_to_cv2_contour(self, detection, frame_shape):
+        """Convert a detection object to a cv2 contour. This is used for drawing the outline on the frame."""
+        raise NotImplementedError()
+
+    def get_dewarped_image_from_frame(self, frame, detection):
+        """Get the dewarped image from a frame and detection object."""
+        raise NotImplementedError()
+
     def recognize(self, frame_burst):
         """Attempt to recognize a card with a list of image data. Return card_info dict or None to fallback."""
         raise NotImplementedError()

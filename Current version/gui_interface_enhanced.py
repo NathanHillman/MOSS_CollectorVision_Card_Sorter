@@ -35,12 +35,15 @@ import numpy as np
 import time
 from datetime import datetime
 from error_codes import ERROR_CODES, lookup as _ec_lookup, format_log as _elog
-from backends.arduino_backend import ArduinoBackend
-from backends.collectorVision_backend import CollectorVisionScanner
-from backends.camera_backend import CameraBackend
+from backends import *
 
 # All globals
 from global_variables import *
+
+# Import sorting options for all games
+from BinSortingByGame import *
+
+
 
 
 class ScannerGUI:
@@ -73,6 +76,8 @@ class ScannerGUI:
         self._target_v = 120
         
         # TODO: Edit these Collection settings (for SKU support)
+        self.scans_dir = os.path.join('Collection', 'ScanImages')
+        os.makedirs(self.scans_dir, exist_ok=True)
         self.collection_enabled = True
         self.default_condition = tk.StringVar(value="Near Mint")
         self.default_language = tk.StringVar(value="EN")
@@ -106,9 +111,9 @@ class ScannerGUI:
         self._setup_gui()
 
         # Initialize backends for camera, recognition, and Arduino
-        self.camera_backend = CameraBackend()
-        self.recognition_backend = CollectorVisionScanner(CAMERA_INDEX, NUM_FRAMES_TO_CAPTURE, MIN_SHARPNESS, MIN_MATCH_THRESHOLD)
-        self.arduino_backend = ArduinoBackend()
+        self.camera_backend = camera_backend.CameraBackend()
+        self.recognition_backend = collectorVision_backend.CollectorVisionBackend(CAMERA_INDEX, NUM_FRAMES_TO_CAPTURE, MIN_SHARPNESS, MIN_MATCH_THRESHOLD)
+        self.arduino_backend = arduino_backend.ArduinoBackend()
         
         # The number of seconds it takes of no card being detected before shutting down
         self.last_card_seen_time = 0
@@ -263,79 +268,14 @@ class ScannerGUI:
                       variable=self.auto_save_mode, bg='#1a1a1a', fg='#fff',
                       selectcolor='#404040', font=('Arial', 8, 'bold')).pack(side=tk.LEFT, padx=5)
         
-        """# Match Backend Selection (pHash only)
-        self._section_label(frame, "MATCH BACKEND")
-        backend_frame = tk.Frame(frame, bg='#1a1a1a', relief=tk.SUNKEN, bd=1)
-        backend_frame.pack(fill=tk.X, padx=20, pady=3)
-        
-        backend_row = tk.Frame(backend_frame, bg='#1a1a1a')
-        backend_row.pack(fill=tk.X, pady=5, padx=8)
-
-        tk.Radiobutton(
-            backend_row,
-            text="pHash (RGB channels)",
-            variable=self.vector_backend,
-            value="PHASH_RGB",
-            command=self.update_vector_backend,
-            bg='#1a1a1a',
-            fg='#fff',
-            selectcolor='#404040',
-            font=('Arial', 9),
-        ).pack(side=tk.LEFT, padx=8)
-        tk.Radiobutton(
-            backend_row,
-            text="pHash (Grayscale)",
-            variable=self.vector_backend,
-            value="PHASH_GRAY",
-            command=self.update_vector_backend,
-            bg='#1a1a1a',
-            fg='#fff',
-            selectcolor='#404040',
-            font=('Arial', 9),
-        ).pack(side=tk.LEFT, padx=8)
-        
-        # Backend status
-        self.backend_status = tk.Label(backend_frame, text="✅ pHash (RGB channels)",
-                                       bg='#1a1a1a', fg='#00ff00', font=('Arial', 8))
-        self.backend_status.pack(pady=3)"""
-
-        # Matching strictness controls
-        match_frame = tk.Frame(backend_frame, bg='#1a1a1a')
-        match_frame.pack(pady=6)
-
-        tk.Label(match_frame, text="Match Threshold:", bg='#1a1a1a', fg='#fff', font=('Arial', 9)).pack(side=tk.LEFT)
-        threshold_spin = tk.Spinbox(match_frame, from_=1, to=512, textvariable=self.match_threshold_var, width=6)
-        threshold_spin.pack(side=tk.LEFT, padx=6)
-
-        # Update scanner settings when values change (if scanner initialized)
-        def _apply_match_settings(*args):
-            try:
-                if self.scanner:
-                    self.scanner.scan_threshold = int(self.match_threshold_var.get())
-            except Exception:
-                pass
-
-        # Trace changes
-        self.match_threshold_var.trace_add('write', _apply_match_settings)
-        
         # Sorting mode (dropdown)
         self._section_label(frame, "SORTING MODE")
         # internal key var used throughout the code (e.g. 'color', 'price', 'alpha')
         self.sorting_var = tk.StringVar(value="color")
 
+        # TODO: Make this dynamic based on the game selected
         # Display labels mapped to internal keys
-        sorting_options = [
-            ("Color", "color"),
-            ("Mana Value", "mana_value"),
-            ("Set", "set"),
-            ("Price", "price"),
-            ("Type", "type"),
-            ("Buy Mode", "buy"),
-            ("Alpha (A-Z)", "alpha"),
-            ("Second Alpha (A-Z)", "second_alpha"),
-            ("Rarity", "rarity"),
-            ("Finish (Foil)", "finish")
-        ]
+        sorting_options = mtg_bin_sorting.SORTING_OPTIONS_MTG
 
         # Combobox shows friendly labels but we store internal keys in self.sorting_var
         display_labels = [label for label, key in sorting_options]
@@ -364,7 +304,8 @@ class ScannerGUI:
         # Row 1: Game and Set filters
         filter_row1 = tk.Frame(frame, bg='#1e1e1e')
         filter_row1.pack(fill=tk.X, padx=20, pady=3)
-        
+
+        """
         tk.Label(filter_row1, text="Game:", bg='#1e1e1e', fg='#aaa', font=('Arial', 9), width=8, anchor=tk.W).pack(side=tk.LEFT)
         self.game_var = tk.StringVar(value="Magic: The Gathering")
         self.game_combo = ttk.Combobox(filter_row1, textvariable=self.game_var, state='readonly', width=25)
@@ -385,7 +326,9 @@ class ScannerGUI:
             self.game_combo.bind('<Return>', lambda e: self.on_game_change())
         except Exception:
             pass
-        
+        """
+
+        # TODO: Probably don't need this?
         tk.Label(filter_row1, text="Set:", bg='#1e1e1e', fg='#aaa', font=('Arial', 9), width=6, anchor=tk.W).pack(side=tk.LEFT, padx=(15, 0))
         self.set_var = tk.StringVar(value="All Sets")
         self.set_combo = ttk.Combobox(filter_row1, textvariable=self.set_var, state='readonly', width=25)
@@ -442,7 +385,7 @@ class ScannerGUI:
         status_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
     #
-    # No change necessary
+    # TODO: Remove all reference to backend variable tinkering.
     #
     def _setup_arduino_tab(self, parent):
         """Setup Arduino control tab"""
@@ -1062,10 +1005,6 @@ class ScannerGUI:
    
     def connect_arduino(self):
         """Connect to Arduino"""
-        if not self.scanner:
-            self.log_status("Scanner not initialized", error=True)
-            return
-
         port = (self.serial_port_var.get() if hasattr(self, 'serial_port_var') else '').strip()
         baud_raw = (self.baud_var.get() if hasattr(self, 'baud_var') else '').strip()
 
@@ -1079,19 +1018,6 @@ class ScannerGUI:
         except Exception:
             baud = 9600
 
-        # Close any existing connection
-        try:
-            if getattr(self.scanner, 'ser', None):
-                try:
-                    self.scanner.ser.close()
-                except Exception:
-                    pass
-                self.scanner.ser = None
-        except Exception:
-            pass
-
-        self.scanner.serial_port = port
-        self.scanner.baud_rate = baud
         self.log_status(f"Connecting to Arduino on {port} @ {baud}...")
 
         # Disable button while connecting to prevent double-clicks
@@ -1103,20 +1029,8 @@ class ScannerGUI:
         def _do_connect():
             ok = False
             try:
-                if self.arduino_backend is not None:
-                    try:
-                        ok = bool(self.arduino_backend.connect(port, baud))
-                    except Exception:
-                        ok = False
+                ok = bool(self.arduino_backend.connect(port, baud))
 
-                """
-                if not ok:
-                    try:
-                        ok = bool(self.scanner.init_serial())
-                    except Exception as e:
-                        self.root.after(0, lambda err=e: self.log_error('E405', str(err)))
-                        ok = False
-                """
             except Exception as e:
                 self.root.after(0, lambda err=e: self.log_error('E405', str(err)))
                 ok = False
@@ -1154,11 +1068,8 @@ class ScannerGUI:
 
     def start_machine(self):
         """Start the machine - disable manual controls"""
-        if not self.scanner or not getattr(self.scanner, 'ser', None):
-            self.log_status("Arduino not connected", error=True)
-            return
-
         response = self._send_arduino("StartMachine")
+
         if response and "OK" in response:
             self.machine_started = True
             self.machine_state_label.configure(text="● STARTED", fg='#44ff44')
@@ -1178,11 +1089,8 @@ class ScannerGUI:
             messagebox.showwarning("Machine Started", "Stop the machine first to use Home")
             return
 
-        if not self.scanner or not getattr(self.scanner, 'ser', None):
-            self.log_status("Arduino not connected", error=True)
-            return
-
         response = self._send_arduino("HomeButton")
+
         self.log_status("→ HomeButton")
         if response:
             self.log_status(f"← {response}")
@@ -1191,12 +1099,9 @@ class ScannerGUI:
 
     
     def stop_machine(self):
-        """Stop the machine - enable manual controls"""
-        if not self.scanner or not self.scanner.ser:
-            self.log_status("Arduino not connected", error=True)
-            return
-        
+        """Stop the machine - enable manual controls"""        
         response = self._send_arduino("StopMachine")
+
         if response and "OK" in response:
             self.machine_started = False
             self.machine_state_label.configure(text="● STOPPED", fg='#ff4444')
@@ -1233,10 +1138,6 @@ class ScannerGUI:
             self.motor_vars[name].set(not self.motor_vars[name].get())
             return
         
-        if not self.scanner or not self.scanner.ser:
-            self.log_status("Arduino not connected", error=True)
-            return
-        
         state = 1 if self.motor_vars[name].get() else 0
         response = self._send_arduino(f"SetMotor,{name},{state}")
         
@@ -1261,15 +1162,13 @@ class ScannerGUI:
             messagebox.showwarning("Machine Started", "Stop the machine first to use manual controls")
             return
         
-        if (self.arduino_backend is not None and self.arduino_backend.is_connected()) or (self.scanner and getattr(self.scanner, 'ser', None)):
-            response = self._send_arduino(cmd)
-            self.log_status(f"→ {cmd}")
-            if response:
-                self._handle_arduino_response(response, cmd)
-                if "MachineStarted" in response:
-                    messagebox.showwarning("Machine Started", "Machine must be STOPPED for this command")
+        response = self._send_arduino(cmd)
+        self.log_status(f"→ {cmd}")
+        if response:
+            self._handle_arduino_response(response, cmd)
+            if "MachineStarted" in response:
+                messagebox.showwarning("Machine Started", "Machine must be STOPPED for this command")
         else:
-            self.log_status("Arduino not connected", error=True)
             self.log_error('E402', 'send_arduino_command')
 
     def _handle_arduino_response(self, response: str, context: str = ""):
@@ -1292,7 +1191,7 @@ class ScannerGUI:
             self.log_error("E509", context or "params sent while not at home")
 
     def _send_arduino(self, cmd):
-        """Route command to Arduino backend"""
+        """Route command to Arduino backend. If the backend has not connected, logs an error and returns None."""
         try:
             if self.arduino_backend.is_connected():
                 try:
@@ -1300,18 +1199,18 @@ class ScannerGUI:
                 except Exception:
                     return None
         except Exception:
+            self.log_status("Arduino not connected", error=True)
             return None
         return None
     
     def toggle_arduino_monitoring(self):
         """Start/stop Arduino monitoring"""
         if self.monitor_var.get():
-            if not (self.scanner and getattr(self.scanner, 'ser', None)):
-                # Allow plugin-based Arduino connections
-                if not (self.arduino_backend is not None and self.arduino_backend.is_connected()):
-                    self.log_status("Connect Arduino first", error=True)
-                    self.monitor_var.set(False)
-                    return
+            if not (self.arduino_backend is not None and self.arduino_backend.is_connected()):
+                self.log_status("Connect Arduino first", error=True)
+                self.monitor_var.set(False)
+                return
+            
             self.arduino_monitoring = True
             self.arduino_monitor_thread = threading.Thread(target=self._arduino_monitor_loop, daemon=True)
             self.arduino_monitor_thread.start()
@@ -1321,6 +1220,9 @@ class ScannerGUI:
             self.log_status("Arduino monitoring stopped")
 
 
+    #
+    # TODO: This right now does nothing. Either change the behavior of arduino_backend or remove this.
+    #
     def _arduino_monitor_loop(self):
         """Monitor Arduino sensors"""
         while self.arduino_monitoring:
@@ -1509,18 +1411,20 @@ class ScannerGUI:
         try:
             ok = self.camera_backend.open(0)
 
+            if not ok:
+                self.log_status("✗ Camera backend failed to open", error=True)
+                return
+            self.log_status("✓ Camera backend opened")
+
             # TODO:Make the camera focus on a specific distance away to ensure 
             #  consistent sharpness across run. Make this a variable that can 
             #  be changed in __init__
             self.camera_backend.set_autofocus(False)
             self.camera_backend.set_focus(255)
         except Exception as e:
-            ok = False
             self.log_status(f"Camera backend open failed: {e}", error=True)
-
-        if not ok:
-            self.log_status("✗ Camera backend failed to open, falling back to OpenCV", error=True)
-            self.camera_backend = None
+            return
+    
 
         self.running = True
         self.last_card_seen_time = time.time()
@@ -1568,10 +1472,14 @@ class ScannerGUI:
 
             detection = self.recognition_backend.detect(frame)
 
+            # If we see a card...
             if detection is not None:
-                # Update the last time a card was seen and draw the contour and label on the display frame
+                # Update the last time a card was seen
                 self.last_card_seen_time = time.time()
-                contour = self._detection_to_contour(detection, frame.shape)
+
+                # Draw the contour and label on the display frame
+                # Each recognition class needs to have a method to convert detection into cv2 contour
+                contour = self.recognition_backend.detection_to_cv2_contour(detection, frame.shape)
                 cv2.drawContours(display_frame, [contour], -1, (0, 255, 0), 3)
                 cv2.putText(display_frame, "CARD DETECTED", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
@@ -1602,6 +1510,7 @@ class ScannerGUI:
                             except Exception:
                                 self._scan_in_progress = False
 
+            # If we don't see a card...
             else:
                 cv2.putText(display_frame, "NO CARD", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
                 
@@ -1620,7 +1529,8 @@ class ScannerGUI:
                     except Exception:
                         self._end_session(reason)
 
-
+            # Currently this only happens when a card is seen, but that might change
+            #  if later we want to draw detection info even when no card is seen.
             if self.detection_info:
                 self._draw_detection_info(display_frame, self.detection_info)
 
@@ -1651,10 +1561,8 @@ class ScannerGUI:
 
         # self.running = False — release any remaining resources (unchanged)
         try:
-            self.camera_backend.close()
-        except Exception:
-            pass
-        try:
+            self.camera_backend.close() # <- This should never result in an exception, but monitor it
+    
             self.root.after(0, lambda: [
                 self.start_btn.configure(state=tk.NORMAL),
                 self.stop_btn.configure(state=tk.DISABLED),
@@ -1662,14 +1570,7 @@ class ScannerGUI:
         except Exception:
             pass
 
-    def _detection_to_contour(self, detection, frame_shape):
-        """CollectorVision detection returns normalized (0-1) corner coordinates — scale into
-        this frame's pixel space before treating them as a cv2 contour."""
-
-        corners = np.asarray(detection.corners, dtype=np.float32)
-        h, w = frame_shape[:2]
-        corners = corners * np.array([w, h], dtype=np.float32)
-        return corners.astype(np.int32).reshape((-1, 1, 2))
+    
 
     
     def _run_scan_thread(self, frame_burst):
@@ -1691,47 +1592,51 @@ class ScannerGUI:
     def _perform_scan(self, frame_burst):
         """frame_burst: list of (frame, detection) tuples."""
         try:
-            # Use the sharpest frame for the saved scan image.
-            best_frame, best_detection = max(frame_burst, key=lambda fd: getattr(fd[1], 'sharpness', 0))
+            
 
-            scan_image_path = None
-            try:
-                warped = self.recognition_backend.get_array_of_frame(best_frame, best_detection)
-                if warped is not None:
-                    scans_dir = os.path.join('Collection', 'ScanImages')
-                    os.makedirs(scans_dir, exist_ok=True)
-                    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    scan_image_path = os.path.join(scans_dir, f"scan_{ts}_{int(time.time()*1000)}.jpg")
-                    cv2.imwrite(scan_image_path, warped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-            except Exception:
-                scan_image_path = None
-
-            card_info = None
+            # Attempt to recognize the card from the frame burst
             try:
                 card_info = self.recognition_backend.recognize(frame_burst)
             except Exception as e:
+                card_info = None
                 self.log_status(f"Recognition backend error: {e}", error=True)
                 self.log_error('E305', str(e))
 
-            # Attach scan image path + backend to card_info for persistence
+            # Create a different filename depending on whether there was a successful scan and card recognition
             try:
-                if scan_image_path and os.path.exists(scan_image_path):
-                    # If filename lacks product id, rename now that we know it
-                    pid = str(card_info.get('product_id') or card_info.get('UniqueID') or card_info.get("id") or '').strip()
-                    if pid and ('scan_' in os.path.basename(scan_image_path)) and (pid not in os.path.basename(scan_image_path)):
-                        try:
-                            base = os.path.dirname(scan_image_path)
-                            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                            new_path = os.path.join(base, f"scan_{ts}_{pid}.jpg")
-                            # Avoid overwrite
-                            if os.path.exists(new_path):
-                                new_path = os.path.join(base, f"scan_{ts}_{pid}_{int(time.time()*1000)}.jpg")
-                            os.replace(scan_image_path, new_path)
-                            scan_image_path = new_path
-                        except Exception:
-                            pass
+                # Use the sharpest frame for the saved scan image.
+                best_frame, best_detection = max(frame_burst, key=lambda fd: getattr(fd[1], 'sharpness', 0))
 
+                # The image of the card in question.
+                warped = self.recognition_backend.get_dewarped_image_from_frame(best_frame, best_detection)
+                scan_image_path = None
+
+                # TODO: If the scan was successful, create a file with the product_ID 
+                #  (Scryfall ID). Change to TCG_ID later.
+                pid = ""
+                if card_info:
+                    pid = str(card_info.get('product_id') or card_info.get('UniqueID') or card_info.get("id") or '').strip()
+                    if not pid:
+                        pid = ""                
+                else:
+                    pid = "failed" # Instead of an ID, show that the recognition failed
+                    
+                    
+                try:
+                    ts = datetime.now().strftime('%Y%m%d_%H%M%S_%f') # Use a timestamp with precision out to microseconds
+                    scan_image_path = os.path.join(
+                        self.scans_dir,
+                        f"scan_{ts}_{pid}.jpg"
+                    )
+                    warped.save(scan_image_path, format="JPEG", quality=92)
+                except Exception:
+                    pass
+
+                # If card recognition failed, do not proceed further.
+                if card_info:
                     card_info['scan_image_path'] = scan_image_path
+                else:
+                    return
             
             except Exception:
                 pass

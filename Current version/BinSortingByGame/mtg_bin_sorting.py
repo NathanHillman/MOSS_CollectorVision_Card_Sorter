@@ -1,3 +1,18 @@
+SORTING_OPTIONS_MTG = [
+    ("Color", "color"),
+    ("Mana Value", "mana_value"),
+    ("Set", "set"),
+    ("Price", "price"),
+    ("Type", "type"),
+    ("Buy Mode", "buy"),
+    ("Alpha (A-Z)", "alpha"),
+    ("Second Alpha (A-Z)", "second_alpha"),
+    ("Rarity", "rarity"),
+    ("Finish (Foil)", "finish")
+]
+
+
+
 class MTGBinSorter:
     """Class for sorting Magic: The Gathering cards into bins based on various criteria."""
     def __init__(self):

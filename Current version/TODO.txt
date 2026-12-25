@@ -32,3 +32,6 @@ Inside card_collection_manager:
 
 There has to be a way to make the repricing of all collections reasonably fast. Maybe pointers to the actual
     price data?
+
+IMPORTANT: Will need to enable the machine to set all values back to a starting postion 
+    (especially how many cards are in the trays) when a sort is completed.

@@ -4,7 +4,6 @@ and then returns the corresponding scryfallID.
 """
 from collections import defaultdict
 import collector_vision as cvg
-import numpy as np
 
 # TODO: Add each of these exceptions to the GUI error log
 class CollectorVisionException(Exception):
@@ -18,7 +17,6 @@ class CatalogFetchingError(CollectorVisionException):
 class ModelLoadError(CollectorVisionException):
     """Raised when the Cornelius/Milo ONNX model fails to load."""
     pass
-
 
 class CollectorVisionScanner:
     def __init__(self, camera_index: int = 0, num_frames: int = 7, 
@@ -63,7 +61,11 @@ class CollectorVisionScanner:
         """
         Run Cornelius on a single frame
 
-        Returns the DetectionResult, or None if no usable card was found.
+        Args:
+          frame: The input frame from the camera.
+
+        Returns:
+          the DetectionResult, or None if no usable card was found.
         """
         try:
             detection = self.detector.detect(frame)
@@ -83,7 +85,15 @@ class CollectorVisionScanner:
     # RETURN THE DEWARPED CARD
     # ============================================================================
     def get_dewarped_card(self, frame, detection=None):
-        """Return the dewarped image of a card, 252 px by 352 px"""
+        """Return the dewarped image of a card, 252 px by 352 px.
+
+        Args:
+          frame: The input frame from the camera.
+          detection: Optional pre-computed detection result.
+
+        Returns:
+          The dewarped image as a PIL Image, or None if no usable card was found.
+        """
         if detection is None:
             detection = self.detect_frame(frame)
             if detection is None:
@@ -92,35 +102,27 @@ class CollectorVisionScanner:
             return detection.dewarp(frame)
         except Exception:
             return None
-        
-    # ============================================================================
-    # THIS IS ONLY USED IN THE GUI INTERFACE FOR MOSS MACHINES. 
-    # ============================================================================
-    def get_array_of_frame(self, frame, detection=None):
-        """Return a BGR numpy crop of the straightened card, or None."""
-        if detection is None:
-            detection = self.detect_frame(frame)
-            if detection is None:
-                return None
-        try:
-            pil_crop = detection.dewarp(frame)
-        except Exception:
-            return None
-        return np.array(pil_crop)[:, :, ::-1]  # RGB -> BGR
 
     # ============================================================================
     # Recognize a card
     # ============================================================================
-    def recognize_card(self, frame_burst: tuple) -> tuple[str, float]:
+    def recognize_card(self, frame_burst: tuple) -> tuple[str, float] | None:
         """
-            Identify a card based on a number of frames and their detections.
-            Normal use case: 
-                - Have a frame from camera
-                - Run detection = detect_frame(frame) 
-                - Create a tuple that is num_frames lone like ((frame, detection), (frame, detection), ...)
-                - Call ID = recognize_card(said_tuple)
-        
-            Returns scryfall ID of best guess and confidence level, or None if recognition failed.
+        Identify a card based on a burst of frames.
+
+        Typical usage:
+            1. Capture a frame from the camera.
+            2. Run detect_frame(frame).
+            3. Repeat until num_frames detections are collected.
+            4. Organize the frames and detections into pairs.
+            5. Pass the collection to recognize_card().
+
+        Args:
+            frame_burst: A tuple of (frame, detection) pairs.
+
+        Returns:
+            A tuple containing the best-matching Scryfall ID and
+            confidence score, or None if recognition fails.
         """
         if not frame_burst:
             return None
@@ -132,8 +134,9 @@ class CollectorVisionScanner:
         for index, pair in enumerate(frame_burst):
             # Organized in (frame, detection) pairs
             try:
-                crop = pair[1].dewarp(pair[0])
+                crop = self.get_dewarped_card(pair[0], pair[1])
             except Exception as e:
+                # print(f"Error dewarping frame {index}: {e}")
                 continue
 
             observations.append({
