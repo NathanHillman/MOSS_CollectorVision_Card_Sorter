@@ -43,6 +43,21 @@ class DetectionAndRecognitionBackendBase:
     def recognize(self, frame_burst):
         """Attempt to recognize a card with a list of image data. Return card_info dict or None to fallback."""
         raise NotImplementedError()
+
+class CollectionBackendBase:
+    """Base class for collection backend."""
+
+    def add_card(self, card_info):
+        """Add a card to the collection."""
+        raise NotImplementedError()
+
+    def remove_card(self, card_id):
+        """Remove a card by its ID."""
+        raise NotImplementedError()
+
+    def list_cards(self):
+        """List all cards in the collection."""
+        raise NotImplementedError()
     
 
 class ArduinoBackendBase:

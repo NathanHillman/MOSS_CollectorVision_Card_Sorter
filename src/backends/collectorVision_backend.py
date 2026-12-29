@@ -4,7 +4,7 @@ import numpy as np
 import collector_vision as cvg
 
 from RecognitionClasses.collectorVision_mtg_recognizer import CollectorVisionScanner
-from Dictionaries.ScryfallDicts import ScryfallDicts
+from Dictionaries.ScryfallDicts import ScryfallDicts # TODO: Eventually replace this with a tcg_id based dictionary
 
 class CollectorVisionBackend(DetectionAndRecognitionBackendBase):
     """Uses Milo to recognize cards from a burst of frames, then fetches card info from the Scryfall dictionary."""
