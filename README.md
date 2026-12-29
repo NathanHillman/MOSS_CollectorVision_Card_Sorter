@@ -9,4 +9,4 @@ project folder:
 
     python -m pip install -r requirements.txt
 
-NOTE: Users on Linux may need to install python3-tk via their system package manager.
+NOTE: Users on Linux may also need to install python3-tk via their system package manager.
