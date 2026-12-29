@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Enhanced GUI Interface for Card Scanner with Arduino Controls
 Features: Live camera, CSV export, Arduino monitoring/control
