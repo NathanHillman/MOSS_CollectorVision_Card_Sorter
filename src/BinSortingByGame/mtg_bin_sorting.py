@@ -75,9 +75,8 @@ class MTGBinSorter:
         
         types = card_info.get("type", "") or card_info.get("types", [])
         
-        if isinstance(types, str) and "token" in types.lower():
-            return "token"
-        elif isinstance(types, list) and any("token" in t.lower() for t in types):
+        if isinstance(types, str) and "token" in types.lower() or \
+            isinstance(types, list) and any("token" in t.lower() for t in types):
             return "token"
         
         return set_code if set_code != "???" else "RejectCard"

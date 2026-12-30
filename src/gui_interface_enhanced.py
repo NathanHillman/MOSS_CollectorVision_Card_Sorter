@@ -635,6 +635,10 @@ class ScannerGUI:
         self.scan_table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         table_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
+    # ============================================================================
+    # TUTORIAL TAB
+    # TODO: This is all wrong. Change this eventually to reflect how to actually use this software.
+    # ============================================================================
     def _setup_tutorial_tab(self, parent):
         """Setup Tutorial / How-To-Use tab with scrollable content."""
         outer = tk.Frame(parent, bg='#1e1e1e')
@@ -707,7 +711,7 @@ class ScannerGUI:
         # PREPARATIONS
         h1("🔧  Preparations — What You Need")
         h2("Required Software & Hardware")
-        step(1, "Python 3.9 or later installed on your system.")
+        step(1, "Python 3.12 or later installed on your system.")
         step(2, "All Python dependencies installed — open a terminal in the project folder and run:  "
                 "pip install -r requirements.txt")
         step(3, "A USB webcam or compatible camera. Camera index 0 is used by default; "

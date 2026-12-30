@@ -19,9 +19,9 @@ class ScryfallDictsError(Exception):
 
 # These dicts have scryfall_ids as the key
 class ScryfallDicts:
-    def __init__(self, destination_directory: WindowsPath = WindowsPath.cwd()):
+    def __init__(self, destination_directory: WindowsPath = None):
         # The filenames we will be using
-        self.DATA_DIR = destination_directory
+        self.DATA_DIR = destination_directory or WindowsPath.cwd()
         self.TEMP_JSON_FILE = self.DATA_DIR / "default-cards.jsonl.gz"
 
         self.BULK_DICT_FILE = self.DATA_DIR / "default-cards.pkl"
